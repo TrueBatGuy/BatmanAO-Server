@@ -1,0 +1,397 @@
+﻿// BatmanAO-Server.c
+// Build: sudo apt update && sudo apt install -y build-essential libmicrohttpd-dev
+//        gcc -O2 BatmanAO-Server.c -o BatmanAO-Server -lmicrohttpd
+// Run:   ./BatmanAO-Server 8385
+// Data layout:
+//   ./data/templates/   savedata.json, inventory.json, catalog.json, motd.json, store.json, credits.json, netvars.dat
+//   ./data/users/<uuid>/ savedata.json, inventory.json
+#define _GNU_SOURCE
+#include <microhttpd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#define PORT_DEFAULT 8385
+#define MAX_REQ_BODY (512*1024)
+#define MAX_RESP     (2*1024*1024)
+
+typedef struct {
+    char* body;
+    size_t body_len;
+} ConnCtx;
+
+static int ensure_dir(const char* path) {
+#ifdef _WIN32
+    int r = _mkdir(path);
+#else
+    int r = mkdir(path, 0755);
+#endif
+    (void)r;
+    return 0;
+}
+
+static int read_entire_file(const char* path, char** out, size_t* outlen) {
+    *out = NULL; *outlen = 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -2; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return -3; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -4; }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -5; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (rd != (size_t)sz) { free(buf); return -6; }
+    buf[sz] = '\0';
+    *out = buf; *outlen = (size_t)sz;
+    return 0;
+}
+
+static int write_entire_file(const char* path, const char* data, size_t len) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t wr = fwrite(data, 1, len, f);
+    fclose(f);
+    return wr == len ? 0 : -2;
+}
+
+// very small base64 (only encode)
+static const char b64tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static char* b64_encode(const unsigned char* data, size_t len) {
+    size_t outlen = 4 * ((len + 2) / 3);
+    char* out = (char*)malloc(outlen + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned v = data[i] << 16;
+        if (i + 1 < len) v |= data[i + 1] << 8;
+        if (i + 2 < len) v |= data[i + 2];
+        out[j++] = b64tab[(v >> 18) & 63];
+        out[j++] = b64tab[(v >> 12) & 63];
+        out[j++] = (i + 1 < len) ? b64tab[(v >> 6) & 63] : '=';
+        out[j++] = (i + 2 < len) ? b64tab[v & 63] : '=';
+    }
+    out[j] = '\0';
+    return out;
+}
+
+// UUID v4 generator (simple)
+static void gen_uuid(char out[37]) {
+    static const char* hex = "0123456789abcdef";
+    unsigned char r[16];
+    for (int i = 0; i < 16; i++) r[i] = (unsigned char)(rand() & 0xFF);
+    r[6] = (r[6] & 0x0F) | 0x40; // version 4
+    r[8] = (r[8] & 0x3F) | 0x80; // variant
+    int p = 0;
+    for (int i = 0; i < 16; i++) {
+        out[p++] = hex[(r[i] >> 4) & 0xF];
+        out[p++] = hex[r[i] & 0xF];
+        if (i == 3 || i == 5 || i == 7 || i == 9) out[p++] = '-';
+    }
+    out[p] = '\0';
+}
+
+// Very small JSON helpers
+static int json_contains_vendor4(const char* s) {
+    if (!s) return 0;
+    return strstr(s, "\"vendor\":4") != NULL;
+}
+static int json_extract_offer_id(const char* s, char* out, size_t outsz) {
+    const char* key = "\"offer_id\":\"";
+    const char* p = strstr(s, key);
+    if (!p) return 0;
+    p += strlen(key);
+    const char* e = strchr(p, '"');
+    if (!e) return 0;
+    size_t n = (size_t)(e - p);
+    if (n >= outsz) n = outsz - 1;
+    memcpy(out, p, n); out[n] = 0;
+    return 1;
+}
+
+// Find "Authorization: Bearer <token>"
+static int get_bearer_token(struct MHD_Connection* c, char* out, size_t outsz) {
+    const char* h = MHD_lookup_connection_value(c, MHD_HEADER_KIND, "Authorization");
+    if (!h) return 0;
+    const char* pref = "Bearer ";
+    if (strncmp(h, pref, strlen(pref)) != 0) return 0;
+    strncpy(out, h + strlen(pref), outsz - 1);
+    out[outsz - 1] = 0;
+    return 1;
+}
+
+// Minimal in-memory map token->user_id (naive). For persistence, user_id dir is enough.
+typedef struct { char* token; char* user; } Pair;
+static Pair* pairs = NULL; static size_t npairs = 0;
+static const char* user_for_token(const char* tok) {
+    if (!tok) return NULL;
+    for (size_t i = 0; i < npairs; i++) if (pairs[i].token && strcmp(pairs[i].token, tok) == 0) return pairs[i].user;
+    return NULL;
+}
+static const char* put_token_user(const char* tok, const char* user) {
+    for (size_t i = 0; i < npairs; i++) if (strcmp(pairs[i].token, tok) == 0) { pairs[i].user = strdup(user); return pairs[i].user; }
+    pairs = (Pair*)realloc(pairs, sizeof(Pair) * (npairs + 1));
+    pairs[npairs].token = strdup(tok);
+    pairs[npairs].user = strdup(user);
+    npairs++;
+    return pairs[npairs - 1].user;
+}
+
+static int send_json(struct MHD_Connection* c, const char* json, unsigned code) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(strlen(json), (void*)json, MHD_RESPMEM_MUST_COPY);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Content-Type", "application/json; charset=utf-8");
+    MHD_add_response_header(r, "Access-Control-Allow-Origin", "*");
+    MHD_add_response_header(r, "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    MHD_add_response_header(r, "Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
+    int ret = MHD_queue_response(c, code, r);
+    MHD_destroy_response(r);
+    return ret;
+}
+static int send_200_ok(struct MHD_Connection* c) { return send_json(c, "{\"ok\":true}", 200); }
+
+// ensure per-user files exist by cloning from templates
+static int ensure_user_files(const char* user_id) {
+    char path[512];
+    snprintf(path, sizeof(path), "data/users/%s", user_id);
+    ensure_dir("data");
+    ensure_dir("data/users");
+    ensure_dir(path);
+    // savedata.json
+    char upath[512], tpath[512];
+    snprintf(upath, sizeof(upath), "%s/savedata.json", path);
+    if (access(upath, F_OK) != 0) {
+        snprintf(tpath, sizeof(tpath), "data/templates/savedata.json");
+        char* buf = NULL; size_t bl = 0;
+        if (0 == read_entire_file(tpath, &buf, &bl)) { write_entire_file(upath, buf, bl); free(buf); }
+    }
+    snprintf(upath, sizeof(upath), "%s/inventory.json", path);
+    if (access(upath, F_OK) != 0) {
+        snprintf(tpath, sizeof(tpath), "data/templates/inventory.json");
+        char* buf = NULL; size_t bl = 0;
+        if (0 == read_entire_file(tpath, &buf, &bl)) { write_entire_file(upath, buf, bl); free(buf); }
+    }
+    return 0;
+}
+
+static int reply_file_json(struct MHD_Connection* c, const char* path) {
+    char* b = NULL; size_t n = 0;
+    if (0 != read_entire_file(path, &b, &n)) return send_json(c, "{\"error\":\"not_found\"}", 404);
+    int ret = send_json(c, b, 200);
+    free(b);
+    return ret;
+}
+static int reply_netvars(struct MHD_Connection* c) {
+    char* b = NULL; size_t n = 0;
+    if (0 != read_entire_file("data/templates/netvars.dat", &b, &n)) return send_json(c, "{\"error\":\"netvars_missing\"}", 404);
+    char* enc = b64_encode((unsigned char*)b, n);
+    free(b);
+    if (!enc) return send_json(c, "{\"error\":\"oom\"}", 500);
+    char* json = NULL;
+    if (asprintf(&json, "{\"data\":\"%s\"}", enc) < 0) { free(enc); return send_json(c, "{\"error\":\"oom\"}", 500); }
+    free(enc);
+    int ret = send_json(c, json, 200);
+    free(json);
+    return ret;
+}
+
+static int handle_get(struct MHD_Connection* c, const char* path, ConnCtx* ctx) {
+    (void)ctx;
+    // /files/netvars.dat
+    if (strcmp(path, "/files/netvars.dat") == 0) return reply_netvars(c);
+    // /motd, /store/catalog/general, /store/offers (GET, но исходник читает тело - мы оставим GET для совместимости отпуская Store по умолчанию)
+    if (strcmp(path, "/motd") == 0) return reply_file_json(c, "data/templates/motd.json");
+    if (strcmp(path, "/store/catalog/general") == 0) return reply_file_json(c, "data/templates/catalog.json");
+    if (strcmp(path, "/store/offers") == 0) return reply_file_json(c, "data/templates/store.json");
+    if (strcmp(path, "/users/me") == 0) {
+        // Если есть токен -> вернем его user_id; иначе сгенерируем эфемерный (но корректней — требовать POST /auth/token)
+        char tok[256];
+        if (get_bearer_token(c, tok, sizeof(tok))) {
+            const char* uid = user_for_token(tok);
+            if (uid) {
+                char* json = NULL;
+                if (asprintf(&json, "{\"user_id\":\"%s\"}", uid) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+                int r = send_json(c, json, 200); free(json); return r;
+            }
+        }
+        // fallback: нулевой GUID для обратной совместимости
+        return send_json(c, "{\"user_id\":\"00000000-0000-0000-0000-000000000000\"}", 200);
+    }
+    if (strcmp(path, "/users/me/inventory") == 0) {
+        char tok[256];
+        const char* inventory_path = "data/templates/inventory.json";
+        if (get_bearer_token(c, tok, sizeof(tok))) {
+            const char* uid = user_for_token(tok);
+            if (uid) {
+                ensure_user_files(uid);
+                static char up[512];
+                snprintf(up, sizeof(up), "data/users/%s/inventory.json", uid);
+                inventory_path = up;
+            }
+        }
+        return reply_file_json(c, inventory_path);
+    }
+    // /users/<uuid>/profile/private
+    if (strncmp(path, "/users/", 7) == 0) {
+        const char* p = path + 7;
+        const char* slash = strchr(p, '/');
+        if (slash && strncmp(slash, "/profile/private", 16) == 0) {
+            char uid[64] = { 0 };
+            size_t n = (size_t)(slash - p);
+            if (n < sizeof(uid)) { memcpy(uid, p, n); uid[n] = 0; }
+            if (strlen(uid) > 0 && strcmp(uid, "00000000-0000-0000-0000-000000000000") != 0) {
+                ensure_user_files(uid);
+                char up[512];
+                snprintf(up, sizeof(up), "data/users/%s/savedata.json", uid);
+                return reply_file_json(c, up);
+            }
+            else {
+                return reply_file_json(c, "data/templates/savedata.json");
+            }
+        }
+    }
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+static int handle_post(struct MHD_Connection* c, const char* path, ConnCtx* ctx) {
+    if (strcmp(path, "/auth/token") == 0) {
+        // Генерим token == user_id для простоты; можно сделать token отдельным
+        char uid[37]; gen_uuid(uid);
+        char tok[37]; memcpy(tok, uid, 37);
+        put_token_user(tok, uid);
+        ensure_user_files(uid);
+        char* json = NULL;
+        if (asprintf(&json,
+            "{"
+            "\"token_type\":\"bearer\","
+            "\"access_token\":\"%s\","
+            "\"expires_in\":315360000,"
+            "\"refresh_token\":\"\""
+            "}", tok) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+        int r = send_json(c, json, 200); free(json); return r;
+    }
+    if (strcmp(path, "/store/vouchers/transactions") == 0) {
+        // Проверяем, содержит ли тело один из известных ваучеров
+        const char* vouchers[] = {
+            "e8fd70ec-f3ec-519b-8b57-70518c4c4f74",
+            "640144eb-7862-5186-90d0-606211ec2271",
+            "54d80a04-cfbc-51a4-91a1-a88a5c96e7ea",
+            "82a9febc-5f11-57db-8464-2ed2b4df74f9",
+            NULL
+        };
+        const char* found = NULL;
+        for (int i = 0; vouchers[i]; ++i) {
+            if (ctx->body && strstr(ctx->body, vouchers[i])) { found = vouchers[i]; break; }
+        }
+        if (found) {
+            char* json = NULL;
+            if (asprintf(&json, "{\"transaction_id\":\"%s\"}", found) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+            int r = send_json(c, json, 200); free(json); return r;
+        }
+        return send_json(c, "{\"error\":\"invalid_voucher\"}", 400);
+    }
+    if (strcmp(path, "/store/purchases/transactions") == 0) {
+        char offer[256];
+        if (json_extract_offer_id(ctx->body ? ctx->body : "", offer, sizeof(offer))) {
+            char* json = NULL;
+            if (asprintf(&json, "{\"transaction_id\":\"%s\"}", offer) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+            int r = send_json(c, json, 200); free(json); return r;
+        }
+        return send_json(c, "{\"error\":\"offer_id_missing\"}", 400);
+    }
+    // В оригинале GET /store/offers читает тело и по "vendor":4 возвращает CreditsStore.
+    // Мы тоже позволим POST /store/offers на всякий случай.
+    if (strcmp(path, "/store/offers") == 0) {
+        const char* file = json_contains_vendor4(ctx->body ? ctx->body : "") ?
+            "data/templates/credits.json" : "data/templates/store.json";
+        return reply_file_json(c, file);
+    }
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+static int handle_put(struct MHD_Connection* c, const char* path, ConnCtx* ctx) {
+    // /users/<uuid>/profile/private -> сохранить SaveData
+    if (strncmp(path, "/users/", 7) == 0) {
+        const char* p = path + 7;
+        const char* slash = strchr(p, '/');
+        if (slash && strncmp(slash, "/profile/private", 16) == 0) {
+            char uid[64] = { 0 };
+            size_t n = (size_t)(slash - p);
+            if (n < sizeof(uid)) { memcpy(uid, p, n); uid[n] = 0; }
+            if (strlen(uid) == 0) return send_json(c, "{\"error\":\"bad_user\"}", 400);
+            ensure_user_files(uid);
+            char up[512];
+            snprintf(up, sizeof(up), "data/users/%s/savedata.json", uid);
+            if (!ctx->body) return send_json(c, "{\"error\":\"empty_body\"}", 400);
+            if (0 != write_entire_file(up, ctx->body, ctx->body_len)) return send_json(c, "{\"error\":\"write_fail\"}", 500);
+            return send_200_ok(c);
+        }
+    }
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+static int ahc(void* cls, struct MHD_Connection* c,
+    const char* url, const char* method,
+    const char* ver, const char* upload_data,
+    size_t* upload_data_size, void** con_cls) {
+    (void)cls; (void)ver;
+    ConnCtx* ctx = (ConnCtx*)(*con_cls);
+    if (!ctx) {
+        ctx = (ConnCtx*)calloc(1, sizeof(ConnCtx));
+        *con_cls = ctx;
+        return MHD_YES;
+    }
+    // CORS preflight
+    if (strcmp(method, "OPTIONS") == 0) {
+        return send_json(c, "{}", 200);
+    }
+    // collect body
+    if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) && *upload_data_size) {
+        size_t newlen = ctx->body_len + *upload_data_size;
+        if (newlen > MAX_REQ_BODY) return MHD_NO;
+        ctx->body = (char*)realloc(ctx->body, newlen + 1);
+        memcpy(ctx->body + ctx->body_len, upload_data, *upload_data_size);
+        ctx->body_len = newlen;
+        ctx->body[newlen] = '\0';
+        *upload_data_size = 0;
+        return MHD_YES;
+    }
+    // dispatch
+    if (strcmp(method, "GET") == 0)  return handle_get(c, url, ctx);
+    if (strcmp(method, "POST") == 0) return handle_post(c, url, ctx);
+    if (strcmp(method, "PUT") == 0)  return handle_put(c, url, ctx);
+    return send_json(c, "{\"error\":\"method_not_allowed\"}", 405);
+}
+
+static void req_done(void* cls, struct MHD_Connection* c, void** con_cls,
+    enum MHD_RequestTerminationCode toe) {
+    (void)cls; (void)c; (void)toe;
+    ConnCtx* ctx = (ConnCtx*)(*con_cls);
+    if (ctx) { free(ctx->body); free(ctx); }
+}
+
+int main(int argc, char** argv) {
+    srand((unsigned)time(NULL));
+    int port = (argc > 1) ? atoi(argv[1]) : PORT_DEFAULT;
+
+    ensure_dir("data");
+    ensure_dir("data/templates");
+    ensure_dir("data/users");
+
+    struct MHD_Daemon* d = MHD_start_daemon(
+        MHD_USE_SELECT_INTERNALLY | MHD_USE_DEBUG,
+        port, NULL, NULL, &ahc, NULL,
+        MHD_OPTION_NOTIFY_COMPLETED, req_done, NULL,
+        MHD_OPTION_END);
+    if (!d) { fprintf(stderr, "Failed to start on %d\n", port); return 1; }
+    printf("BatComputer server listening on 0.0.0.0:%d\n", port);
+    puts("Press Ctrl+C to stop.");
+    // sleep forever
+    for (;;) pause();
+    MHD_stop_daemon(d);
+    return 0;
+}

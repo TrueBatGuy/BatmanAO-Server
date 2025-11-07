@@ -1,0 +1,236 @@
+﻿// ao_save_ip_only.c — сохраняет прогресс ТОЛЬКО по IP + ваучеры (минималка)
+#define _GNU_SOURCE
+#include <microhttpd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
+
+#define MAX_REQ (1024*1024)
+
+typedef struct { char* body; size_t len; } Ctx;
+
+// --- fs helpers ---
+static int ensure_dir(const char* p){
+#ifdef _WIN32
+  _mkdir(p); return 0;
+#else
+  return (mkdir(p,0755)==0 || errno==EEXIST) ? 0 : -1;
+#endif
+}
+static int write_all(const char* path, const void* data, size_t n){
+  FILE* f=fopen(path,"wb"); if(!f) return -1;
+  size_t w=fwrite(data,1,n,f); fclose(f); return (w==n)?0:-2;
+}
+
+// --- ip helpers ---
+static void ip_to_safe(const char* ip, char* out, size_t outsz){
+  size_t j=0; for(size_t i=0; ip && ip[i] && j+1<outsz; ++i){
+    char c=ip[i]; out[j++]=(c==':'||c=='/'||c=='\\')?'_':c;
+  } out[j]=0;
+}
+static const char* client_ip(struct MHD_Connection* c, char buf[64]){
+  buf[0]=0;
+#ifndef _WIN32
+  const union MHD_ConnectionInfo* ci = MHD_get_connection_info(c, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
+  if (ci && ci->client_addr){
+    const struct sockaddr* sa=ci->client_addr;
+    if (sa->sa_family==AF_INET){
+      struct sockaddr_in* in=(struct sockaddr_in*)sa; inet_ntop(AF_INET,&in->sin_addr,buf,64);
+    } else if (sa->sa_family==AF_INET6){
+      struct sockaddr_in6* in6=(struct sockaddr_in6*)sa; inet_ntop(AF_INET6,&in6->sin6_addr,buf,64);
+    }
+  }
+#endif
+  return buf[0]?buf:NULL;
+}
+
+// --- http helpers ---
+static void add_cors(struct MHD_Response* r)
+{
+  MHD_add_response_header(r,"Access-Control-Allow-Origin","*");
+  MHD_add_response_header(r,"Access-Control-Allow-Methods","GET, POST, PUT, OPTIONS");
+  MHD_add_response_header(r,"Access-Control-Allow-Headers","Content-Type, Accept, Authorization");
+}
+static enum MHD_Result send_json(struct MHD_Connection* c, const char* s, int code){
+  struct MHD_Response* r=MHD_create_response_from_buffer(strlen(s),(void*)s,MHD_RESPMEM_MUST_COPY);
+  if(!r) return MHD_NO; MHD_add_response_header(r,"Content-Type","application/json; charset=utf-8"); add_cors(r);
+  enum MHD_Result out=MHD_queue_response(c,code,r); MHD_destroy_response(r); return out;
+}
+static enum MHD_Result send_204(struct MHD_Connection* c){
+  struct MHD_Response* r=MHD_create_response_from_buffer(0,(void*)"",MHD_RESPMEM_PERSISTENT);
+  if(!r) return MHD_NO; add_cors(r); enum MHD_Result out=MHD_queue_response(c,204,r); MHD_destroy_response(r); return out;
+}
+
+// --- tiny savedata flag editor (append/replace top-level "key":true/false) ---
+static int set_flag_in_savedata_ip(const char* ip, const char* key, int value){
+  char safe[64]; ip_to_safe(ip,safe,sizeof(safe));
+  char dir[256]; snprintf(dir,sizeof(dir),"data/users/%s", safe[0]?safe:"0");
+  char path[512]; snprintf(path,sizeof(path),"%s/savedata.json",dir);
+  ensure_dir("data"); ensure_dir("data/users"); ensure_dir(dir);
+  if (access(path,F_OK)!=0) write_all(path,"{}",2);
+
+  // load
+  FILE* f=fopen(path,"rb"); if(!f) return -1;
+  fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+  char* buf=(char*)malloc((size_t)sz+1); if(!buf){ fclose(f); return -2; }
+  fread(buf,1,(size_t)sz,f); fclose(f); buf[sz]=0;
+
+  char patF[256], patT[256]; snprintf(patF,sizeof(patF),"\"%s\":false",key); snprintf(patT,sizeof(patT),"\"%s\":true",key);
+  const char* src = value?patF:patT;
+  const char* dst = value?patT:patF;
+
+  char* pos=strstr(buf,src); char* out=NULL; size_t outlen=0;
+  if (pos){
+    size_t head=(size_t)(pos-buf), tail=(size_t)sz-head-strlen(src);
+    out=(char*)malloc(head+strlen(dst)+tail+1);
+    memcpy(out,buf,head);
+    memcpy(out+head,dst,strlen(dst));
+    memcpy(out+head+strlen(dst), pos+strlen(src), tail);
+    out[head+strlen(dst)+tail]=0;
+  } else {
+    char* last=strrchr(buf,'}'); if(!last){ free(buf); return -3; }
+    int need_comma=0; const char* p=last-1;
+    while(p>=buf && (*p==' '||*p=='\n'||*p=='\r'||*p=='\t')) --p;
+    if (p>=buf && *p!='{' && *p!=',') need_comma=1;
+    char add[300]; snprintf(add,sizeof(add),"\"%s\":%s",key,value?"true":"false");
+    size_t head=(size_t)(last-buf), tail=(size_t)sz-head;
+    out=(char*)malloc((size_t)sz + (need_comma?1:0) + strlen(add) + 1);
+    size_t j=0; memcpy(out+j,buf,head); j+=head; if(need_comma) out[j++]=','; memcpy(out+j,add,strlen(add)); j+=strlen(add); memcpy(out+j,last,tail); j+=tail; out[j]=0;
+  }
+  int rc=write_all(path, out?out:buf, out?strlen(out):(size_t)sz);
+  free(buf); if(out) free(out); return rc;
+}
+
+// --- voucher mapping (дописывай по мере надобности) ---
+static const char* voucher_flag(const char* uuid){
+  if (uuid && strcmp(uuid,"e8fd70ec-f3ec-519b-8b57-70518c4c4f74")==0) return "WeaponCache_Crate1_Redeemed";
+  return NULL;
+}
+
+// --- routing ---
+static enum MHD_Result handle_put(struct MHD_Connection* c, const char* url, Ctx* ctx)
+{
+  char ip[64]={0}; client_ip(c,ip);
+  char safe[64]; ip_to_safe(ip,safe,sizeof(safe));
+  char base[256]; snprintf(base,sizeof(base),"data/users/%s", safe[0]?safe:"0");
+  ensure_dir("data"); ensure_dir("data/users"); ensure_dir(base);
+
+  // прогресс — игнорируем <id> в URL, всегда пишем по IP
+  if (strstr(url,"/profile/private")){
+    if (!ctx->body || !ctx->len) return send_json(c,"{\"error\":\"empty\"}",400);
+    char path[512]; snprintf(path,sizeof(path),"%s/savedata.json", base);
+    if (write_all(path, ctx->body, ctx->len)!=0) return send_json(c,"{\"error\":\"write_fail\"}",500);
+    return send_json(c,"{}",200);
+  }
+
+  // redeem ваучера: ожидаем /store/vouchers/<uuid>
+  if (strncmp(url,"/store/vouchers/",16)==0){
+    const char* uuid = url+16;
+    if (*uuid){
+      // помечаем redeemed-файлом
+      char vdir[512]; snprintf(vdir,sizeof(vdir),"%s/vouchers", base); ensure_dir(vdir);
+      char mark[768]; snprintf(mark,sizeof(mark),"%s/%s.redeemed", vdir, uuid);
+      const char* line="redeemed\n"; write_all(mark,line,strlen(line));
+      // и ставим флаг в savedata
+      const char* flag=voucher_flag(uuid);
+      if (flag) set_flag_in_savedata_ip(ip, flag, 1);
+      return send_204(c);
+    } else {
+      // некоторые билды шлют PUT /store/vouchers/ без UUID — просто 200 OK
+      return send_json(c,"{}",200);
+    }
+  }
+
+  return send_json(c,"{\"error\":\"not_found\"}",404);
+}
+
+// /auth/token
+static enum MHD_Result handle_post(struct MHD_Connection* c, const char* url, Ctx* ctx)
+{
+  // транзакция ваучера: "voucher_id=<uuid>"
+  if (strcmp(url,"/store/vouchers/transactions")==0){
+    const char* body = (ctx&&ctx->body)?ctx->body:"";
+    const char* key="voucher_id="; const char* p=strstr(body,key);
+    char uuid[128]={0};
+    if (p){ p+=strlen(key); size_t n=0; while(p[n] && p[n]!='&' && n+1<sizeof(uuid)) { uuid[n]=p[n]; n++; } uuid[n]=0; }
+    if (!uuid[0]) return send_json(c,"{\"error\":\"voucher_id_missing\"}",400);
+    char* j=NULL; if (asprintf(&j,"{\"transaction_id\":\"%s\"}",uuid)<0) return send_json(c,"{\"error\":\"oom\"}",500);
+    enum MHD_Result r=send_json(c,j,200); free(j); return r;
+  }
+  return send_json(c,"{}",200);
+}
+
+// /users/me
+// /users/me/inventory
+// /store/catalog/general
+// /files/netvars.dat
+// /store/offers?page=1&vendor=0
+// /users//profile/private     <-- Заметь тут // между ним по-любому должен быть id пользователя, но у нас его нет, т.к. мы не можем расшифровать ticket, поэтому используем IP!!!
+// /motd?channels.0=all&channels.1=all_wbid&channels.2=multiplayer&channels.3=multiplayer_wbid&country=US&page=1&per_page=10
+static enum MHD_Result handle_get(struct MHD_Connection* c, const char* url)
+{
+  // GET профиля — читаем savedata.json по IP, игнорируя id в URL
+  if (strstr(url,"/profile/private")){
+    char ip[64]={0}; client_ip(c,ip);
+    char safe[64]; ip_to_safe(ip,safe,sizeof(safe));
+    char path[512]; snprintf(path,sizeof(path),"data/users/%s/savedata.json", safe[0]?safe:"0");
+    FILE* f=fopen(path,"rb"); if(!f) return send_json(c,"{}",200);
+    fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+    char* buf=(char*)malloc((size_t)sz+1); fread(buf,1,(size_t)sz,f); fclose(f); buf[sz]=0;
+    enum MHD_Result r=send_json(c,buf,200); free(buf); return r;
+  }
+
+  return send_json(c,"{}",200);
+}
+
+// --- MHD plumbing ---
+static enum MHD_Result ahc(void* cls, struct MHD_Connection* c,
+  const char* url, const char* method, const char* ver,
+  const char* upload, size_t* upsz, void** con_cls)
+{
+  (void)cls; (void)ver;
+  Ctx* ctx=(Ctx*)(*con_cls);
+  if(!ctx){ ctx=(Ctx*)calloc(1,sizeof(Ctx)); *con_cls=ctx; return MHD_YES; }
+
+  if (strcmp(method,"OPTIONS")==0) return send_json(c,"{}",200);
+
+  if ((strcmp(method,"PUT")==0 || strcmp(method,"POST")==0) && *upsz){
+    size_t nl=ctx->len+*upsz; if (nl>MAX_REQ) return MHD_NO;
+    ctx->body=(char*)realloc(ctx->body,nl+1);
+    memcpy(ctx->body+ctx->len, upload, *upsz);
+    ctx->len=nl; ctx->body[nl]=0; *upsz=0; return MHD_YES;
+  }
+
+  if (strcmp(method,"GET")==0)  return handle_get(c,url);
+  if (strcmp(method,"POST")==0) return handle_post(c,url,ctx);
+  if (strcmp(method,"PUT")==0)  return handle_put(c,url,ctx);
+
+  return send_json(c,"{}",200);
+}
+
+static void done(void* cls, struct MHD_Connection* c, void** con_cls, enum MHD_RequestTerminationCode toe){
+  (void)cls; (void)c; (void)toe;
+  Ctx* ctx=(Ctx*)(*con_cls); if(ctx){ free(ctx->body); free(ctx); }
+}
+
+int main(int argc, char** argv){
+  int port=(argc>1)?atoi(argv[1]):8385;
+  ensure_dir("data"); ensure_dir("data/users");
+
+  struct MHD_Daemon* d=MHD_start_daemon(
+    MHD_USE_SELECT_INTERNALLY,
+    port, NULL,NULL, ahc, NULL,
+    MHD_OPTION_NOTIFY_COMPLETED, done, NULL,
+    MHD_OPTION_END);
+  if(!d){ fprintf(stderr,"start fail %d\n", port); return 1; }
+  printf("ao_save_ip_only listening on 0.0.0.0:%d\n", port);
+  for(;;) pause();
+  MHD_stop_daemon(d); return 0;
+}

@@ -1,0 +1,348 @@
+﻿// BatmanAO-Server-stick.c
+// Minimal AO server (wback2-like) + PARTY STICKINESS:
+// - Saves profile at /users/<WBID>/profile/private
+// - Basic endpoints: /auth/token, /store/catalog/general, /store/offers, /motd, /files/netvars.dat
+// - Sessions: /sessions (POST), /sessions (GET), /sessions/<id>/join (POST), /matchmaking/find (GET)
+// - Party stickiness: players automatically rejoin the same host on Replay/Find without new Steam invite.
+
+#define _GNU_SOURCE
+#include <microhttpd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
+#include <time.h>
+
+#define MAX_REQ (1024*1024)
+
+// ----------------- Req ctx -----------------
+typedef struct { char* body; size_t len; } Ctx;
+
+// ----------------- FS helpers -----------------
+static int ensure_dir(const char* p) {
+#ifdef _WIN32
+    _mkdir(p); return 0;
+#else
+    return (mkdir(p, 0755) == 0 || errno == EEXIST) ? 0 : -1;
+#endif
+}
+static int write_all(const char* path, const void* data, size_t n) {
+    FILE* f = fopen(path, "wb"); if (!f) return -1;
+    size_t w = fwrite(data, 1, n, f); fclose(f); return (w == n) ? 0 : -2;
+}
+static char* read_all(const char* path, size_t* out) {
+    FILE* f = fopen(path, "rb"); if (!f) { if (out)*out = 0; return NULL; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char* buf = (char*)malloc((size_t)sz + 1); if (!buf) { fclose(f); return NULL; }
+    fread(buf, 1, (size_t)sz, f); fclose(f); buf[sz] = 0; if (out)*out = (size_t)sz; return buf;
+}
+
+// ----------------- Client IP -----------------
+static void ip_to_safe(const char* ip, char* out, size_t outsz) {
+    size_t j = 0; for (size_t i = 0; ip && ip[i] && j + 1 < outsz; ++i) { char c = ip[i]; out[j++] = (c == ':' || c == '/' || c == '\\') ? '_' : c; } out[j] = 0;
+}
+static const char* client_ip(struct MHD_Connection* c, char buf[64]) {
+    buf[0] = 0;
+#ifndef _WIN32
+    const union MHD_ConnectionInfo* ci = MHD_get_connection_info(c, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
+    if (ci && ci->client_addr) {
+        const struct sockaddr* sa = ci->client_addr;
+        if (sa->sa_family == AF_INET) {
+            struct sockaddr_in* in = (struct sockaddr_in*)sa; inet_ntop(AF_INET, &in->sin_addr, buf, 64);
+        }
+        else if (sa->sa_family == AF_INET6) {
+            struct sockaddr_in6* in6 = (struct sockaddr_in6*)sa; inet_ntop(AF_INET6, &in6->sin6_addr, buf, 64);
+        }
+    }
+#endif
+    return buf[0] ? buf : NULL;
+}
+
+// ----------------- JSON/CORS helpers -----------------
+static void add_cors(struct MHD_Response* r) {
+    MHD_add_response_header(r, "Access-Control-Allow-Origin", "*");
+    MHD_add_response_header(r, "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    MHD_add_response_header(r, "Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
+}
+static enum MHD_Result send_json(struct MHD_Connection* c, const char* s, int code) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(strlen(s), (void*)s, MHD_RESPMEM_MUST_COPY);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Content-Type", "application/json; charset=utf-8");
+    add_cors(r);
+    enum MHD_Result out = MHD_queue_response(c, code, r); MHD_destroy_response(r); return out;
+}
+
+// ----------------- Profile paths (WBID or IP fallback) -----------------
+static int parse_user_id_from_path(const char* url, char* out, size_t outsz) {
+    // expect /users/<WBID>/profile/private
+    if (strncmp(url, "/users/", 7) != 0) return 0;
+    const char* p = url + 7; const char* slash = strstr(p, "/profile/private");
+    if (!slash) return 0;
+    size_t n = (size_t)(slash - p); if (n >= outsz) n = outsz - 1;
+    memcpy(out, p, n); out[n] = 0; return 1;
+}
+static void user_base_from_wbid_or_ip(struct MHD_Connection* c, const char* wbid, char base[256]) {
+    ensure_dir("data"); ensure_dir("data/users");
+    if (wbid && wbid[0]) {
+        snprintf(base, 256, "data/users/%s", wbid);
+    }
+    else {
+        char ip[64] = { 0 }, safe[64] = { 0 }; client_ip(c, ip); ip_to_safe(ip, safe, sizeof(safe));
+        snprintf(base, 256, "data/users/%s", safe[0] ? safe : "0");
+    }
+    ensure_dir(base);
+}
+static void path_savedata(const char* base, char out[512]) { snprintf(out, 512, "%s/savedata.json", base); }
+
+// ----------------- Sessions -----------------
+typedef struct {
+    char id[40];
+    char mode[32];
+    char map[32];
+    time_t created;
+    int max_players;
+    int players;
+} Session;
+
+#define MAX_SESS 64
+static Session g_sessions[MAX_SESS];
+static int g_sess_cnt = 0;
+
+static const char* new_session_id(void) {
+    static char sid[40];
+    snprintf(sid, sizeof(sid), "%08x-%04x-%04x-%04x-%08x",
+        (unsigned)rand(), rand() & 0xFFFF, rand() & 0xFFFF, rand() & 0xFFFF, (unsigned)rand());
+    return sid;
+}
+static Session* find_session(const char* id) {
+    for (int i = 0; i < g_sess_cnt; i++) if (strcmp(g_sessions[i].id, id) == 0) return &g_sessions[i];
+    return NULL;
+}
+
+// ----------------- PARTY STICKINESS -----------------
+// Map: host_key -> current session_id
+typedef struct { char host[128]; char session_id[40]; } HostBind;
+#define MAX_HOST_BINDS 128
+static HostBind g_host_binds[MAX_HOST_BINDS];
+static int g_host_binds_cnt = 0;
+
+// Map: player_key -> host_key (recent follow)
+typedef struct { char player[128]; char host[128]; time_t ts; } FollowBind;
+#define MAX_FOLLOW_BINDS 1024
+static FollowBind g_follow[MAX_FOLLOW_BINDS];
+static int g_follow_cnt = 0;
+
+// Key is WBID if known, otherwise IP (fallback)
+static void key_from_wbid_or_ip(struct MHD_Connection* c, const char* wbid_or_null, char key[128]) {
+    if (wbid_or_null && wbid_or_null[0]) { strncpy(key, wbid_or_null, 127); key[127] = 0; return; }
+    char ip[64] = { 0 }; client_ip(c, ip); if (!ip[0]) strcpy(ip, "0"); strncpy(key, ip, 127); key[127] = 0;
+}
+static void hostbind_set(const char* host, const char* sess) {
+    for (int i = 0; i < g_host_binds_cnt; i++) if (!strcmp(g_host_binds[i].host, host)) {
+        strncpy(g_host_binds[i].session_id, sess, sizeof(g_host_binds[i].session_id) - 1);
+        return;
+    }
+    if (g_host_binds_cnt < MAX_HOST_BINDS) {
+        strncpy(g_host_binds[g_host_binds_cnt].host, host, sizeof(g_host_binds[g_host_binds_cnt].host) - 1);
+        strncpy(g_host_binds[g_host_binds_cnt].session_id, sess, sizeof(g_host_binds[g_host_binds_cnt].session_id) - 1);
+        g_host_binds_cnt++;
+    }
+}
+static const char* hostbind_get(const char* host) {
+    for (int i = 0; i < g_host_binds_cnt; i++) if (!strcmp(g_host_binds[i].host, host)) return g_host_binds[i].session_id;
+    return NULL;
+}
+static void follow_set(const char* player, const char* host) {
+    time_t now = time(NULL);
+    for (int i = 0; i < g_follow_cnt; i++) if (!strcmp(g_follow[i].player, player)) {
+        strncpy(g_follow[i].host, host, sizeof(g_follow[i].host) - 1);
+        g_follow[i].ts = now; return;
+    }
+    if (g_follow_cnt < MAX_FOLLOW_BINDS) {
+        strncpy(g_follow[g_follow_cnt].player, player, sizeof(g_follow[g_follow_cnt].player) - 1);
+        strncpy(g_follow[g_follow_cnt].host, host, sizeof(g_follow[g_follow_cnt].host) - 1);
+        g_follow[g_follow_cnt].ts = now; g_follow_cnt++;
+    }
+}
+static const char* follow_get_host(const char* player, int max_age_sec) {
+    time_t now = time(NULL);
+    for (int i = 0; i < g_follow_cnt; i++) if (!strcmp(g_follow[i].player, player)) {
+        if ((int)(now - g_follow[i].ts) <= max_age_sec) return g_follow[i].host;
+        return NULL;
+    }
+    return NULL;
+}
+
+// ----------------- Endpoints -----------------
+static enum MHD_Result get_sessions(struct MHD_Connection* c) {
+    char buf[4096]; size_t pos = 0;
+    pos += snprintf(buf + pos, sizeof(buf) - pos, "{\"sessions\":[");
+    for (int i = 0; i < g_sess_cnt; i++) {
+        Session* s = &g_sessions[i];
+        pos += snprintf(buf + pos, sizeof(buf) - pos,
+            "%s{\"id\":\"%s\",\"mode\":\"%s\",\"map\":\"%s\",\"players\":%d,\"max\":%d}",
+            (i ? "," : ""), s->id, s->mode, s->map, s->players, s->max_players);
+        if (pos >= sizeof(buf) - 128) break;
+    }
+    pos += snprintf(buf + pos, sizeof(buf) - pos, "]}");
+    return send_json(c, buf, 200);
+}
+static enum MHD_Result post_sessions(struct MHD_Connection* c, Ctx* ctx) {
+    (void)ctx;
+    if (g_sess_cnt >= MAX_SESS) return send_json(c, "{\"error\":\"full\"}", 503);
+    Session s = { 0 };
+    strncpy(s.id, new_session_id(), sizeof(s.id) - 1);
+    strncpy(s.mode, "TDM", sizeof(s.mode) - 1);
+    strncpy(s.map, "Industrial", sizeof(s.map) - 1);
+    s.max_players = 8; s.players = 1; s.created = time(NULL);
+    g_sessions[g_sess_cnt++] = s;
+
+    // bind host -> this session (host key by WBID if known; here we only have IP)
+    char host_key[128]; key_from_wbid_or_ip(c, /*WBID*/ NULL, host_key);
+    hostbind_set(host_key, s.id);
+
+    char out[256];
+    snprintf(out, sizeof(out), "{\"session_id\":\"%s\",\"join_url\":\"/sessions/%s/join\"}", s.id, s.id);
+    return send_json(c, out, 200);
+}
+static enum MHD_Result post_sessions_join(struct MHD_Connection* c, const char* url) {
+    const char* p = url + strlen("/sessions/");
+    const char* slash = strstr(p, "/join"); if (!slash) return send_json(c, "{\"error\":\"bad_url\"}", 400);
+    char id[64] = { 0 }; size_t n = (size_t)(slash - p); if (n >= sizeof(id)) n = sizeof(id) - 1; memcpy(id, p, n);
+
+    Session* s = find_session(id); if (!s) return send_json(c, "{\"error\":\"not_found\"}", 404);
+    if (s->players >= s->max_players) return send_json(c, "{\"error\":\"full\"}", 409);
+    s->players++;
+
+    // player follows host who owns this session
+    char player_key[128]; key_from_wbid_or_ip(c, /*WBID*/ NULL, player_key);
+    char host_key[128] = "";
+    for (int i = 0; i < g_host_binds_cnt; i++) {
+        if (!strcmp(g_host_binds[i].session_id, s->id)) {
+            strncpy(host_key, g_host_binds[i].host, 127);
+            break;
+        }
+    }
+    if (host_key[0]) follow_set(player_key, host_key);
+
+    return send_json(c, "{\"joined\":true}", 200);
+}
+static enum MHD_Result get_matchmaking_find(struct MHD_Connection* c) {
+    // If player recently followed a host, return that host's current session
+    char player_key[128]; key_from_wbid_or_ip(c, /*WBID*/ NULL, player_key);
+    const char* host = follow_get_host(player_key, 60 * 30); // 30 min sticky
+    if (host) {
+        const char* sess = hostbind_get(host);
+        if (sess) {
+            char out[160]; snprintf(out, sizeof(out), "{\"session_id\":\"%s\"}", sess);
+            return send_json(c, out, 200);
+        }
+    }
+    // fallback: create a new session or return the first
+    if (g_sess_cnt == 0) { Ctx tmp = { 0 }; return post_sessions(c, &tmp); }
+    char out[160]; snprintf(out, sizeof(out), "{\"session_id\":\"%s\"}", g_sessions[0].id);
+    return send_json(c, out, 200);
+}
+
+static enum MHD_Result handle_get(struct MHD_Connection* c, const char* url) {
+    if (strcmp(url, "/health") == 0) return send_json(c, "{\"status\":\"ok\"}", 200);
+
+    // required dummies
+    if (strcmp(url, "/store/catalog/general") == 0) return send_json(c, "{\"items\":[]}", 200);
+    if (strcmp(url, "/store/offers") == 0)         return send_json(c, "{\"offers\":[]}", 200);
+    if (strcmp(url, "/motd") == 0)                 return send_json(c, "{\"text\":\"welcome\"}", 200);
+    if (strcmp(url, "/files/netvars.dat") == 0)    return send_json(c, "{\"data\":\"\"}", 200);
+
+    // sessions
+    if (strcmp(url, "/sessions") == 0)         return get_sessions(c);
+    if (strcmp(url, "/matchmaking/find") == 0) return get_matchmaking_find(c);
+
+    // profile GET: /users/<WBID>/profile/private
+    char wbid[128] = { 0 };
+    if (parse_user_id_from_path(url, wbid, sizeof(wbid))) {
+        char base[256], path[512]; user_base_from_wbid_or_ip(c, wbid, base); path_savedata(base, path);
+        size_t n = 0; char* buf = read_all(path, &n);
+        if (!buf) return send_json(c, "{}", 200);
+        enum MHD_Result r = send_json(c, buf, 200); free(buf); return r;
+    }
+
+    // default 200 {}
+    return send_json(c, "{}", 200);
+}
+
+static enum MHD_Result handle_put(struct MHD_Connection* c, const char* url, Ctx* ctx) {
+    // profile PUT: /users/<WBID>/profile/private
+    char wbid[128] = { 0 };
+    if (parse_user_id_from_path(url, wbid, sizeof(wbid))) {
+        char base[256], path[512]; user_base_from_wbid_or_ip(c, wbid, base); path_savedata(base, path);
+        if (!ctx->body || !ctx->len) return send_json(c, "{\"error\":\"empty\"}", 400);
+        if (write_all(path, ctx->body, ctx->len) != 0) return send_json(c, "{\"error\":\"write_fail\"}", 500);
+        return send_json(c, "{}", 200);
+    }
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+static enum MHD_Result handle_post(struct MHD_Connection* c, const char* url, Ctx* ctx) {
+    (void)ctx;
+    if (strcmp(url, "/auth/token") == 0) return send_json(c, "{\"id\":1,\"token_type\":\"bearer\",\"access_token\":\"x\"}", 200);
+
+    if (strcmp(url, "/sessions") == 0) return post_sessions(c, ctx);
+    if (strncmp(url, "/sessions/", 10) == 0 && strstr(url, "/join")) return post_sessions_join(c, url);
+
+    return send_json(c, "{}", 200);
+}
+
+// ----------------- MHD glue -----------------
+static enum MHD_Result ahc(void* cls, struct MHD_Connection* c,
+    const char* url, const char* method, const char* ver,
+    const char* upload, size_t* upsz, void** con_cls) {
+    (void)cls; (void)ver;
+    Ctx* ctx = (Ctx*)(*con_cls);
+    if (!ctx) { ctx = (Ctx*)calloc(1, sizeof(Ctx)); *con_cls = ctx; return MHD_YES; }
+
+    // fprintf(stderr,"%s %s\n",method,url);
+
+    if (strcmp(method, "OPTIONS") == 0) return send_json(c, "{}", 200);
+
+    if ((strcmp(method, "PUT") == 0 || strcmp(method, "POST") == 0) && *upsz) {
+        size_t nl = ctx->len + *upsz; if (nl > MAX_REQ) return MHD_NO;
+        ctx->body = (char*)realloc(ctx->body, nl + 1);
+        memcpy(ctx->body + ctx->len, upload, *upsz);
+        ctx->len = nl; ctx->body[nl] = 0; *upsz = 0; return MHD_YES;
+    }
+
+    if (strcmp(method, "GET") == 0)  return handle_get(c, url);
+    if (strcmp(method, "POST") == 0) return handle_post(c, url, ctx);
+    if (strcmp(method, "PUT") == 0)  return handle_put(c, url, ctx);
+
+    return send_json(c, "{}", 200);
+}
+static void done(void* cls, struct MHD_Connection* c, void** con_cls, enum MHD_RequestTerminationCode toe) {
+    (void)cls; (void)c; (void)toe;
+    Ctx* ctx = (Ctx*)(*con_cls); if (ctx) { free(ctx->body); free(ctx); }
+}
+
+int main(int argc, char** argv) {
+    srand((unsigned)time(NULL));
+    int port = (argc > 1) ? atoi(argv[1]) : 8385;
+    ensure_dir("data"); ensure_dir("data/users");
+
+    struct MHD_Daemon* d = MHD_start_daemon(
+        MHD_USE_SELECT_INTERNALLY
+#ifdef MHD_USE_DUAL_STACK
+        | MHD_USE_DUAL_STACK
+#endif
+        , port, NULL, NULL, ahc, NULL,
+        MHD_OPTION_NOTIFY_COMPLETED, done, NULL,
+        MHD_OPTION_END);
+    if (!d) { fprintf(stderr, "start fail %d\n", port); return 1; }
+    printf("AO server listening on 0.0.0.0:%d (stickiness ON)\n", port);
+    for (;;) pause();
+    MHD_stop_daemon(d); return 0;
+}

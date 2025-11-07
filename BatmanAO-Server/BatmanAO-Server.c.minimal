@@ -1,0 +1,56 @@
+﻿// ao_compat.c — всегда 200 OK, базовые ответы для AO
+#define _GNU_SOURCE
+#include <microhttpd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static enum MHD_Result json(struct MHD_Connection* c, const char* s, int code) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(strlen(s), (void*)s, MHD_RESPMEM_MUST_COPY);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Content-Type", "application/json; charset=utf-8");
+    MHD_add_response_header(r, "Access-Control-Allow-Origin", "*");
+    MHD_add_response_header(r, "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    MHD_add_response_header(r, "Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
+    enum MHD_Result out = MHD_queue_response(c, code, r);
+    MHD_destroy_response(r); return out;
+}
+
+static enum MHD_Result ahc(void* cls, struct MHD_Connection* c,
+    const char* url, const char* method, const char* ver,
+    const char* upload_data, size_t* upload_data_size, void** con_cls) {
+    (void)cls; (void)ver;
+    if (*con_cls == NULL) { *con_cls = (void*)1; return MHD_YES; } // init
+
+    // слейка тела для POST/PUT (AO иногда шлет)
+    static char buf[1]; if ((*upload_data_size) > 0) { *upload_data_size = 0; return MHD_YES; }
+
+    if (strcmp(method, "OPTIONS") == 0) return json(c, "{}", 200);
+
+    // Минимальные «ожидаемые» ответы:
+    if (strcmp(url, "/auth/token") == 0 && strcmp(method, "POST") == 0) {
+        // Вернем фиктивный id=1
+        return json(c, "{\"id\":1,\"token_type\":\"bearer\",\"access_token\":\"\"}", 200);
+    }
+    if (strcmp(url, "/store/catalog/general") == 0)  return json(c, "{\"items\":[]}", 200);
+    if (strcmp(url, "/store/offers") == 0)          return json(c, "{\"offers\":[]}", 200);
+    if (strcmp(url, "/motd") == 0)                  return json(c, "{\"text\":\"welcome\"}", 200);
+    if (strcmp(url, "/files/netvars.dat") == 0)     return json(c, "{\"data\":\"\"}", 200);
+
+    // Любые profile/inventory — всегда 200
+    if (strstr(url, "/profile/private")) return json(c, "{}", 200);
+    if (strstr(url, "/inventory"))       return json(c, "{\"items\":[]}", 200);
+
+    // По умолчанию — 200 OK с пустым JSON
+    return json(c, "{}", 200);
+}
+
+int main(int argc, char** argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 8385;
+    struct MHD_Daemon* d = MHD_start_daemon(MHD_USE_SELECT_INTERNALLY, port, NULL, NULL, ahc, NULL, MHD_OPTION_END);
+    if (!d) { fprintf(stderr, "failed start %d\n", port); return 1; }
+    printf("AO-compat listening on 0.0.0.0:%d\n", port);
+    for (;;) pause();
+    MHD_stop_daemon(d); return 0;
+}

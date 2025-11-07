@@ -1,0 +1,914 @@
+﻿// BatmanAO-Server.c  (identify by IP; BAN only by IP; no kick; tokens/tickets are logged only)
+//
+// Build:
+//   sudo apt update && sudo apt install -y build-essential libmicrohttpd-dev
+//   gcc -g -O0 -fno-omit-frame-pointer BatmanAO-Server.c -o BatmanAO-Server $(pkg-config --cflags --libs libmicrohttpd) -pthread
+// Run:
+//   ./BatmanAO-Server 8385
+//
+// Layout:
+//   data/users/index_ip.txt        (строки: "<id>\t<ip>\n")        <-- индекс по IP
+//   data/users/<id>/savedata.json
+//   data/users/<id>/inventory.json
+//   data/users/<id>/meta.json      ({"nickname":"..."})
+//   data/users/<id>/vouchers/<uuid>.redeemed
+//   data/sessions/<safe-ip>.txt    ({"id":N,"token":"...","ticket":"...","ip":"..."})
+//   data/revoked_ip/<safe-ip>.ban  (строка с IP)
+//   data/templates/*
+
+#define _GNU_SOURCE
+#include <microhttpd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <pthread.h>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <dirent.h>
+#include <sys/types.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <strings.h>
+#endif
+
+// ---------- consts ----------
+#define PORT_DEFAULT 8385
+#define MAX_REQ_BODY (512*1024)
+#define MAX_RESP     (2*1024*1024)
+
+// ---------- state ----------
+static volatile sig_atomic_t g_stop = 0;
+static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+// ---------- Conn Ctx ----------
+typedef struct { char* body; size_t body_len; } ConnCtx;
+
+// ---------- Session ----------
+typedef struct {
+    int id;
+    char* token;      // логируем, но не используем для идентификации
+    char* ticket;     // логируем
+    char  ip[64];
+    char* user_agent;
+    char* nickname;
+    time_t last_seen;
+} Session;
+
+static Session* sessions = NULL;
+static size_t   nsessions = 0;
+static pthread_mutex_t g_sess_mx = PTHREAD_MUTEX_INITIALIZER;
+
+// ---------- fwd decl ----------
+static int ensure_dir(const char* path);
+static int read_entire_file(const char* path, char** out, size_t* outlen);
+static int write_entire_file(const char* path, const char* data, size_t len);
+static void ensure_templates(void);
+static int ensure_users_root(void);
+static int ensure_sessions_root(void);
+static int ensure_revoked_ip_root(void);
+static int ensure_user_files(int id);
+static int save_user_nickname(int id, const char* nick);
+static int load_user_nickname(int id, char* out, size_t outsz);
+
+static int ensure_index_ip_file(void);
+static int get_or_assign_id_for_ip(const char* ip);
+static int find_id_for_ip_noassign(const char* ip);
+
+static int is_ip_banned_fs(const char* ip);
+static void set_ip_banned_fs(const char* ip, int banned);
+
+static int form_get_kv(const char* body, const char* key, char* out, size_t outsz);
+static int get_bearer_token(struct MHD_Connection* c, char* out, size_t outsz);
+
+static int id_for_ip(const char* ip);
+
+static enum MHD_Result send_json(struct MHD_Connection* c, const char* json, unsigned code);
+static enum MHD_Result send_no_content(struct MHD_Connection* c);
+
+// ====== tiny helpers for vouchers/savedata ======
+static enum MHD_Result send_no_content(struct MHD_Connection* c) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(0, (void*)"", MHD_RESPMEM_PERSISTENT);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Access-Control-Allow-Origin", "*");
+    MHD_add_response_header(r, "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    MHD_add_response_header(r, "Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
+    enum MHD_Result ret = MHD_queue_response(c, 204, r);
+    MHD_destroy_response(r);
+    return ret;
+}
+
+// map конкретных ваучеров → флаг в savedata.json
+static const char* voucher_uuid_to_savedata_flag(const char* uuid) {
+    if (uuid && strcmp(uuid, "e8fd70ec-f3ec-519b-8b57-70518c4c4f74") == 0) return "WeaponCache_Crate1_Redeemed";
+    // добавляй свои соответствия:
+    return NULL;
+}
+
+// очень простой правитель JSON — включает/добавляет булев флаг на верхнем уровне
+static int set_flag_in_savedata(int uid, const char* key, int value) {
+    if (uid <= 0 || !key || !*key) return -1;
+    char path[256]; snprintf(path, sizeof(path), "data/users/%d/savedata.json", uid);
+    char* buf = NULL; size_t bl = 0;
+    if (read_entire_file(path, &buf, &bl) != 0) {
+        ensure_user_files(uid);
+        const char* init = "{}";
+        write_entire_file(path, init, 2);
+        if (read_entire_file(path, &buf, &bl) != 0) return -2;
+    }
+    char pat_false[256], pat_true[256];
+    snprintf(pat_false, sizeof(pat_false), "\"%s\":false", key);
+    snprintf(pat_true, sizeof(pat_true), "\"%s\":true", key);
+
+    char* out = NULL; size_t out_len = 0;
+
+    char* pos = strstr(buf, value ? pat_false : pat_true);
+    if (pos) {
+        const char* repl = value ? pat_true : pat_false;
+        size_t head = (size_t)(pos - buf);
+        size_t tail = bl - head - strlen(value ? pat_false : pat_true);
+        out_len = head + strlen(repl) + tail;
+        out = (char*)malloc(out_len + 1);
+        if (!out) { free(buf); return -3; }
+        memcpy(out, buf, head);
+        memcpy(out + head, repl, strlen(repl));
+        memcpy(out + head + strlen(repl), pos + strlen(value ? pat_false : pat_true), tail);
+        out[out_len] = 0;
+    }
+    else {
+        char* last = strrchr(buf, '}');
+        if (!last) { free(buf); return -4; }
+        int need_comma = 0;
+        const char* p = last - 1;
+        while (p >= buf && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) --p;
+        if (p >= buf && *p != '{' && *p != ',') need_comma = 1;
+
+        char add[300]; snprintf(add, sizeof(add), "\"%s\":%s", key, value ? "true" : "false");
+        size_t head = (size_t)(last - buf);
+        size_t tail = bl - head;
+        size_t ins = (need_comma ? 1 : 0) + strlen(add);
+        out_len = bl + ins;
+        out = (char*)malloc(out_len + 1);
+        if (!out) { free(buf); return -5; }
+        size_t j = 0;
+        memcpy(out + j, buf, head); j += head;
+        if (need_comma) out[j++] = ',';
+        memcpy(out + j, add, strlen(add)); j += strlen(add);
+        memcpy(out + j, last, tail); j += tail;
+        out[j] = 0;
+    }
+
+    int rc = write_entire_file(path, out ? out : buf, out ? out_len : bl);
+    free(buf);
+    if (out) free(out);
+    return rc;
+}
+
+// ---------- Utils ----------
+static void ip_to_safe_filename(const char* ip, char* out, size_t outsz) {
+    if (!out || !outsz) return;
+    if (!ip) { out[0] = 0; return; }
+    size_t j = 0;
+    for (size_t i = 0; ip[i] && j + 1 < outsz; ++i) {
+        char c = ip[i];
+        if (c == ':' || c == '/' || c == '\\') out[j++] = '_';
+        else out[j++] = c;
+    }
+    out[j] = 0;
+}
+static int get_client_ip_str(struct MHD_Connection* c, char out[64]) {
+    if (!out) return 0; out[0] = 0;
+#ifndef _WIN32
+    const union MHD_ConnectionInfo* ci = MHD_get_connection_info(c, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
+    if (ci && ci->client_addr) {
+        const struct sockaddr* sa = ci->client_addr;
+        if (sa->sa_family == AF_INET) {
+            struct sockaddr_in* in = (struct sockaddr_in*)sa;
+            inet_ntop(AF_INET, &in->sin_addr, out, 64);
+        }
+        else if (sa->sa_family == AF_INET6) {
+            struct sockaddr_in6* in6 = (struct sockaddr_in6*)sa;
+            inet_ntop(AF_INET6, &in6->sin6_addr, out, 64);
+        }
+    }
+#endif
+    return out[0] != 0;
+}
+static int ensure_dir(const char* path) {
+#ifdef _WIN32
+    int r = _mkdir(path);
+    if (r == 0 || errno == EEXIST) return 0;
+    fprintf(stderr, "mkdir('%s') failed: %d\n", path, errno); return -1;
+#else
+    int r = mkdir(path, 0755);
+    if (r == 0 || errno == EEXIST) return 0;
+    perror("mkdir"); fprintf(stderr, "mkdir('%s') failed (errno=%d)\n", path, errno); return -1;
+#endif
+}
+static int read_entire_file(const char* path, char** out, size_t* outlen) {
+    *out = NULL; *outlen = 0; FILE* f = fopen(path, "rb"); if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -2; }
+    long sz = ftell(f); if (sz < 0) { fclose(f); return -3; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -4; }
+    char* b = (char*)malloc((size_t)sz + 1); if (!b) { fclose(f); return -5; }
+    size_t rd = fread(b, 1, (size_t)sz, f); fclose(f);
+    if (rd != (size_t)sz) { free(b); return -6; }
+    b[sz] = 0; *out = b; *outlen = (size_t)sz; return 0;
+}
+static int write_entire_file(const char* path, const char* data, size_t len) {
+    FILE* f = fopen(path, "wb"); if (!f) return -1;
+    size_t wr = fwrite(data, 1, len, f); fclose(f); return wr == len ? 0 : -2;
+}
+static void ensure_templates(void) {
+    ensure_dir("data"); ensure_dir("data/templates");
+    struct { const char* p; const char* j; } files[] = {
+      {"data/templates/catalog.json","{\"items\":[]}\n"},
+      {"data/templates/motd.json","{\"text\":\"welcome\"}\n"},
+      {"data/templates/store.json","{\"offers\":[]}\n"},
+      {"data/templates/credits.json","{\"credits\":[]}\n"},
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
+        if (access(files[i].p, F_OK) != 0) write_entire_file(files[i].p, files[i].j, strlen(files[i].j));
+    if (access("data/templates/savedata.json", F_OK) != 0) write_entire_file("data/templates/savedata.json", "{}\n", 3);
+    if (access("data/templates/inventory.json", F_OK) != 0) write_entire_file("data/templates/inventory.json", "{\"items\":[]}\n", 14);
+    if (access("data/templates/netvars.dat", F_OK) != 0) write_entire_file("data/templates/netvars.dat", "", 0);
+}
+static int ensure_users_root(void) { if (ensure_dir("data") != 0) return -1; return ensure_dir("data/users"); }
+static int ensure_sessions_root(void) { if (ensure_dir("data") != 0) return -1; return ensure_dir("data/sessions"); }
+static int ensure_revoked_ip_root(void) { if (ensure_dir("data") != 0) return -1; return ensure_dir("data/revoked_ip"); }
+
+// ---------- users files ----------
+static int ensure_user_files(int id) {
+    if (id <= 0) return -1;
+    if (ensure_users_root() != 0) return -1;
+    char dir[256]; snprintf(dir, sizeof(dir), "data/users/%d", id); ensure_dir(dir);
+
+    char p[256], t[256];
+    snprintf(p, sizeof(p), "%s/savedata.json", dir);
+    if (access(p, F_OK) != 0) {
+        char* b = NULL; size_t bl = 0;
+        snprintf(t, sizeof(t), "data/templates/savedata.json");
+        if (read_entire_file(t, &b, &bl) == 0) { write_entire_file(p, b, bl); free(b); }
+    }
+    snprintf(p, sizeof(p), "%s/inventory.json", dir);
+    if (access(p, F_OK) != 0) {
+        char* b = NULL; size_t bl = 0;
+        snprintf(t, sizeof(t), "data/templates/inventory.json");
+        if (read_entire_file(t, &b, &bl) == 0) { write_entire_file(p, b, bl); free(b); }
+    }
+    snprintf(p, sizeof(p), "%s/meta.json", dir);
+    if (access(p, F_OK) != 0) write_entire_file(p, "{\"nickname\":\"\"}\n", 18);
+
+    snprintf(p, sizeof(p), "%s/vouchers", dir);
+    ensure_dir(p);
+
+    return 0;
+}
+static int save_user_nickname(int id, const char* nick) {
+    if (!nick) nick = "";
+    char p[256]; snprintf(p, sizeof(p), "data/users/%d/meta.json", id);
+    char* j = NULL; if (asprintf(&j, "{\"nickname\":\"%s\"}\n", nick) < 0) return -1;
+    int rc = write_entire_file(p, j, strlen(j)); free(j); return rc;
+}
+static int load_user_nickname(int id, char* out, size_t outsz) {
+    char p[256]; snprintf(p, sizeof(p), "data/users/%d/meta.json", id);
+    char* b = NULL; size_t bl = 0; if (read_entire_file(p, &b, &bl) != 0) { if (outsz) out[0] = 0; return -1; }
+    const char* key = "\"nickname\":\""; const char* q = strstr(b, key);
+    if (!q) { free(b); if (outsz) out[0] = 0; return -1; }
+    q += strlen(key); const char* e = strchr(q, '"'); if (!e) { free(b); if (outsz) out[0] = 0; return -1; }
+    size_t n = (size_t)(e - q); if (n >= outsz) n = outsz - 1; memcpy(out, q, n); out[n] = 0; free(b); return 0;
+}
+
+// ---------- urlencoded ----------
+static char hex2n(char c) { if (c >= '0' && c <= '9') return c - '0'; if (c >= 'a' && c <= 'f') return c - 'a' + 10; if (c >= 'A' && c <= 'F') return c - 'A' + 10; return 0; }
+static char* url_decode_dup(const char* s) {
+    if (!s) return NULL; size_t n = strlen(s);
+    char* o = (char*)malloc(n + 1); if (!o) return NULL; size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '+') o[j++] = ' ';
+        else if (s[i] == '%' && i + 2 < n && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            o[j++] = (hex2n(s[i + 1]) << 4) | hex2n(s[i + 2]); i += 2;
+        }
+        else o[j++] = s[i];
+    }
+    o[j] = 0; return o;
+}
+static int form_get_kv(const char* body, const char* key, char* out, size_t outsz) {
+    if (!body || !key || !out || !outsz) return 0; size_t klen = strlen(key);
+    const char* p = body;
+    while (p && *p) {
+        const char* amp = strchr(p, '&'); size_t seg = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg >= klen + 1 && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            char* dec = url_decode_dup(p + klen + 1); if (!dec) return 0;
+            strncpy(out, dec, outsz - 1); out[outsz - 1] = 0; free(dec); return 1;
+        }
+        p = amp ? amp + 1 : NULL;
+    }
+    return 0;
+}
+
+// ---------- index by IP ----------
+static void trim_nl(char* s) { if (!s) return; size_t n = strlen(s); while (n && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == '\0')) s[--n] = 0; }
+static int ensure_index_ip_file(void) {
+    if (ensure_users_root() != 0) return -1;
+    if (access("data/users/index_ip.txt", F_OK) != 0) {
+        FILE* f = fopen("data/users/index_ip.txt", "wb"); if (!f) return -1; fclose(f);
+    }
+    return 0;
+}
+static int get_or_assign_id_for_ip(const char* ip) {
+    if (!ip || !*ip) return -1;
+    if (ensure_index_ip_file() != 0) return -1;
+
+    // поиск
+    char* buf = NULL; size_t bl = 0;
+    if (read_entire_file("data/users/index_ip.txt", &buf, &bl) == 0) {
+        char* save = NULL;
+        for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            trim_nl(line); if (!*line) continue;
+            char* tab = strchr(line, '\t'); if (!tab) continue;
+            *tab = 0; int id = atoi(line);
+            const char* pip = tab + 1;
+            if (strcmp(pip, ip) == 0) { free(buf); return id; }
+        }
+        free(buf);
+    }
+
+    // новый id = max+1
+    int max_id = 0;
+    if (read_entire_file("data/users/index_ip.txt", &buf, &bl) == 0) {
+        char* save = NULL;
+        for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            trim_nl(line); if (!*line) continue;
+            char* tab = strchr(line, '\t'); if (!tab) continue;
+            *tab = 0; int id = atoi(line); if (id > max_id) max_id = id;
+        }
+        free(buf);
+    }
+    int new_id = max_id + 1;
+    FILE* f = fopen("data/users/index_ip.txt", "ab"); if (!f) return -1;
+    fprintf(f, "%d\t%s\n", new_id, ip);
+    fclose(f);
+    return new_id;
+}
+static int find_id_for_ip_noassign(const char* ip) {
+    if (!ip || !*ip) return 0;
+    if (ensure_index_ip_file() != 0) return 0;
+    char* buf = NULL; size_t bl = 0;
+    if (read_entire_file("data/users/index_ip.txt", &buf, &bl) != 0) return 0;
+    int found = 0; char* save = NULL;
+    for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        trim_nl(line); if (!*line) continue; char* tab = strchr(line, '\t'); if (!tab) continue;
+        *tab = 0; int id = atoi(line); const char* pip = tab + 1;
+        if (strcmp(pip, ip) == 0) { found = id; break; }
+    }
+    free(buf);
+    return found;
+}
+
+// ---------- BAN by IP (persist) ----------
+static int is_ip_banned_fs(const char* ip) {
+    if (!ip) return 0;
+    if (ensure_revoked_ip_root() != 0) return 0;
+    char safe[512]; ip_to_safe_filename(ip, safe, sizeof(safe)); if (!safe[0]) return 0;
+    char p[768]; snprintf(p, sizeof(p), "data/revoked_ip/%s.ban", safe);
+    return access(p, F_OK) == 0;
+}
+static void set_ip_banned_fs(const char* ip, int banned) {
+    if (!ip) return;
+    if (ensure_revoked_ip_root() != 0) return;
+    char safe[512]; ip_to_safe_filename(ip, safe, sizeof(safe)); if (!safe[0]) return;
+    char p[768]; snprintf(p, sizeof(p), "data/revoked_ip/%s.ban", safe);
+    if (banned) {
+        FILE* f = fopen(p, "wb"); if (f) { fwrite(ip, 1, strlen(ip), f); fwrite("\n", 1, 1, f); fclose(f); }
+    }
+    else {
+        unlink(p);
+    }
+}
+
+// ---------- sessions (keyed by IP) ----------
+static Session* find_sess_by_ip_nolock(const char* ip) {
+    if (!ip) return NULL;
+    for (size_t i = 0; i < nsessions; i++) if (strcmp(sessions[i].ip, ip) == 0) return &sessions[i];
+    return NULL;
+}
+static Session* ensure_session_by_ip(const char* ip, int id, const char* token, const char* ticket) {
+    pthread_mutex_lock(&g_sess_mx);
+    Session* s = find_sess_by_ip_nolock(ip ? ip : "");
+    if (!s) {
+        sessions = (Session*)realloc(sessions, sizeof(Session) * (nsessions + 1));
+        s = &sessions[nsessions++]; memset(s, 0, sizeof(*s));
+        if (ip) strncpy(s->ip, ip, sizeof(s->ip) - 1);
+        s->id = id;
+        if (token)  s->token = strdup(token);
+        if (ticket) s->ticket = strdup(ticket);
+    }
+    else {
+        s->id = id;
+        if (token) { if (s->token)  free(s->token);  s->token = strdup(token); }
+        if (ticket) { if (s->ticket) free(s->ticket); s->ticket = strdup(ticket); }
+    }
+    s->last_seen = time(NULL);
+    pthread_mutex_unlock(&g_sess_mx);
+    return s;
+}
+static int save_session_to_disk(const char* token, int id, const char* ticket, const char* ip) {
+    if (ensure_sessions_root() != 0) return -1;
+    char safe[512]; ip_to_safe_filename(ip, safe, sizeof(safe)); if (!safe[0]) return -1;
+    char path[768]; snprintf(path, sizeof(path), "data/sessions/%s.txt", safe);
+    char* j = NULL;
+    if (asprintf(&j, "{\"id\":%d,\"token\":\"%s\",\"ticket\":\"%s\",\"ip\":\"%s\"}\n",
+        id, token ? token : "", ticket ? ticket : "", ip ? ip : "") < 0) return -1;
+    int rc = write_entire_file(path, j, strlen(j)); free(j); return rc;
+}
+static int load_session_from_disk(const char* ip, int* id_out, char** ticket_out) {
+    char safe[512]; ip_to_safe_filename(ip, safe, sizeof(safe)); if (!safe[0]) return -1;
+    char path[768]; snprintf(path, sizeof(path), "data/sessions/%s.txt", safe);
+    char* b = NULL; size_t n = 0; if (read_entire_file(path, &b, &n) != 0) return -1;
+    const char* q;
+    q = strstr(b, "\"id\":"); *id_out = q ? atoi(q + 5) : 0;
+    const char* TP = "\"ticket\":\""; q = strstr(b, TP);
+    if (q) { q += strlen(TP); const char* e = strchr(q, '\"'); if (e) { size_t k = (size_t)(e - q); char* t = (char*)malloc(k + 1); memcpy(t, q, k); t[k] = 0; *ticket_out = t; } }
+    free(b); return 0;
+}
+static void update_session_runtime(struct MHD_Connection* c) {
+    char ip[64] = { 0 }; get_client_ip_str(c, ip);
+    const char* ua = MHD_lookup_connection_value(c, MHD_HEADER_KIND, "User-Agent");
+    pthread_mutex_lock(&g_sess_mx);
+    Session* s = find_sess_by_ip_nolock(ip);
+    if (s) {
+        s->last_seen = time(NULL);
+        if (ua) { free(s->user_agent); s->user_agent = strdup(ua); }
+        if (!s->nickname || !s->nickname[0]) {
+            char nn[128] = { 0 }; if (load_user_nickname(s->id, nn, sizeof(nn)) == 0 && nn[0]) {
+                if (s->nickname) free(s->nickname); s->nickname = strdup(nn);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_sess_mx);
+}
+static int id_for_ip(const char* ip) {
+    if (!ip || !*ip) return 0;
+    pthread_mutex_lock(&g_sess_mx);
+    Session* s = find_sess_by_ip_nolock(ip);
+    if (s) { int uid = s->id; pthread_mutex_unlock(&g_sess_mx); return uid; }
+    pthread_mutex_unlock(&g_sess_mx);
+
+    int uid = 0; char* ticket = NULL;
+    if (load_session_from_disk(ip, &uid, &ticket) == 0) {
+        ensure_session_by_ip(ip, uid, NULL, ticket ? ticket : "");
+        if (ticket) free(ticket);
+        pthread_mutex_lock(&g_sess_mx);
+        s = find_sess_by_ip_nolock(ip);
+        int res = s ? s->id : 0;
+        pthread_mutex_unlock(&g_sess_mx);
+        return res;
+    }
+    return 0;
+}
+
+// ---------- replies ----------
+static char* b64_encode(const unsigned char* d, size_t l) {
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t outlen = 4 * ((l + 2) / 3); char* o = (char*)malloc(outlen + 1); if (!o) return NULL;
+    size_t j = 0; for (size_t i = 0; i < l; i += 3) {
+        unsigned v = d[i] << 16; if (i + 1 < l) v |= d[i + 1] << 8; if (i + 2 < l) v |= d[i + 2];
+        o[j++] = tab[(v >> 18) & 63]; o[j++] = tab[(v >> 12) & 63]; o[j++] = (i + 1 < l) ? tab[(v >> 6) & 63] : '='; o[j++] = (i + 2 < l) ? tab[v & 63] : '=';
+    } o[j] = 0; return o;
+}
+static enum MHD_Result send_json(struct MHD_Connection* c, const char* json, unsigned code) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(strlen(json), (void*)json, MHD_RESPMEM_MUST_COPY);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Content-Type", "application/json; charset=utf-8");
+    MHD_add_response_header(r, "Access-Control-Allow-Origin", "*");
+    MHD_add_response_header(r, "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    MHD_add_response_header(r, "Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
+    enum MHD_Result ret = MHD_queue_response(c, code, r); MHD_destroy_response(r); return ret;
+}
+static enum MHD_Result reply_file_json(struct MHD_Connection* c, const char* p) {
+    char* b = NULL; size_t n = 0; if (read_entire_file(p, &b, &n) != 0) return send_json(c, "{\"error\":\"not_found\"}", 404);
+    enum MHD_Result r = send_json(c, b, 200); free(b); return r;
+}
+static int get_auth_token(struct MHD_Connection* c, char* out, size_t outsz) {
+    const char* h = MHD_lookup_connection_value(c, MHD_HEADER_KIND, "Authorization"); if (!h) return 0;
+    const char* p = h; while (*p && isspace((unsigned char)*p)) ++p;
+    if (strncasecmp(p, "Bearer ", 7) == 0) p += 7; else if (strncasecmp(p, "Basic ", 6) == 0) p += 6;
+    strncpy(out, p, outsz - 1); out[outsz - 1] = 0; return out[0] != 0;
+}
+static int get_bearer_token(struct MHD_Connection* c, char* out, size_t outsz) { return get_auth_token(c, out, outsz); }
+
+// ---------- auth guard (by IP) ----------
+static int require_auth_id_not_banned(struct MHD_Connection* c, int* out_id, char* tokbuf, size_t tokbuf_sz) {
+    char ip[64] = { 0 }; get_client_ip_str(c, ip);
+    if (!ip[0]) return 401;
+    if (is_ip_banned_fs(ip)) return 403;
+    if (tokbuf && tokbuf_sz) { tokbuf[0] = 0; get_bearer_token(c, tokbuf, tokbuf_sz); } // опционально
+    int id = id_for_ip(ip);
+    if (id <= 0) return 401;
+    if (out_id) *out_id = id;
+    return 0;
+}
+
+// ---------- path parsing ----------
+static int parse_id_from_path(const char* path, int* id_out, const char** after_id) {
+    if (strncmp(path, "/users/", 7) != 0) return 0;
+    const char* p = path + 7; char* end = NULL; long v = strtol(p, &end, 10);
+    if (end == p || v < 0 || v > 2147483647) return 0;
+    *id_out = (int)v; if (after_id) *after_id = end; return 1;
+}
+
+// ---------- routers ----------
+static enum MHD_Result reply_netvars(struct MHD_Connection* c) {
+    char* b = NULL; size_t n = 0; if (read_entire_file("data/templates/netvars.dat", &b, &n) != 0) return send_json(c, "{\"error\":\"netvars_missing\"}", 404);
+    char* enc = b64_encode((unsigned char*)b, n); free(b); if (!enc) return send_json(c, "{\"error\":\"oom\"}", 500);
+    char* j = NULL; if (asprintf(&j, "{\"data\":\"%s\"}", enc) < 0) { free(enc); return send_json(c, "{\"error\":\"oom\"}", 500); }
+    free(enc); enum MHD_Result r = send_json(c, j, 200); free(j); return r;
+}
+
+static enum MHD_Result handle_get(struct MHD_Connection* c, const char* url, ConnCtx* ctx) {
+    (void)ctx;
+    if (strcmp(url, "/files/netvars.dat") == 0) return reply_netvars(c);
+    if (strcmp(url, "/motd") == 0) return reply_file_json(c, "data/templates/motd.json");
+    if (strcmp(url, "/store/catalog/general") == 0) return reply_file_json(c, "data/templates/catalog.json");
+    if (strcmp(url, "/store/offers") == 0) {
+        const char* v = MHD_lookup_connection_value(c, MHD_GET_ARGUMENT_KIND, "vendor");
+        return reply_file_json(c, (v && strcmp(v, "4") == 0) ? "data/templates/credits.json" : "data/templates/store.json");
+    }
+    if (strcmp(url, "/users/me") == 0) {
+        int id = 0; int rc = require_auth_id_not_banned(c, &id, NULL, 0);
+        if (rc == 0) {
+            char* j = NULL; if (asprintf(&j, "{\"id\":%d}", id) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+            enum MHD_Result r = send_json(c, j, 200); free(j); return r;
+        }
+        return send_json(c, rc == 403 ? "{\"error\":\"banned\"}" : "{\"id\":0}", rc == 403 ? 403 : 200);
+    }
+    if (strcmp(url, "/users/me/inventory") == 0) {
+        int id = 0; int rc = require_auth_id_not_banned(c, &id, NULL, 0);
+        const char* p = "data/templates/inventory.json";
+        if (rc == 0 && id > 0) { ensure_user_files(id); static char up[256]; snprintf(up, sizeof(up), "data/users/%d/inventory.json", id); p = up; }
+        else if (rc == 403) { return send_json(c, "{\"error\":\"banned\"}", 403); }
+        return reply_file_json(c, p);
+    }
+
+    int id; const char* after = NULL;
+    if (parse_id_from_path(url, &id, &after) && after && strncmp(after, "/profile/private", 16) == 0) {
+        int owner = 0; int rc = require_auth_id_not_banned(c, &owner, NULL, 0);
+        if (rc != 0) return send_json(c, rc == 403 ? "{\"error\":\"banned\"}" : "{\"error\":\"unauthorized\"}", rc == 403 ? 403 : 401);
+        if (owner != id) return send_json(c, "{\"error\":\"forbidden\"}", 403);
+        ensure_user_files(id);
+        char p[256]; snprintf(p, sizeof(p), "data/users/%d/savedata.json", id);
+        return reply_file_json(c, p);
+    }
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+static enum MHD_Result handle_post(struct MHD_Connection* c, const char* url, ConnCtx* ctx) {
+    if (strcmp(url, "/auth/token") == 0) {
+        char ip[64] = { 0 }; get_client_ip_str(c, ip);
+        if (!ip[0]) return send_json(c, "{\"error\":\"ip_missing\"}", 400);
+        if (is_ip_banned_fs(ip)) return send_json(c, "{\"error\":\"banned\"}", 403);
+
+        char tok[2048] = { 0 }; get_bearer_token(c, tok, sizeof(tok)); // опционально (для логов)
+        int id = get_or_assign_id_for_ip(ip); if (id <= 0) return send_json(c, "{\"error\":\"id_assign_failed\"}", 500);
+
+        char ticket[4096] = { 0 };
+        if (ctx && ctx->body) {
+            if (!form_get_kv(ctx->body, "ticket", ticket, sizeof(ticket)))
+                form_get_kv(ctx->body, "encrypted_app_ticket", ticket, sizeof(ticket));
+        }
+
+        ensure_session_by_ip(ip, id, tok[0] ? tok : NULL, ticket);
+        if (save_session_to_disk(tok[0] ? tok : "", id, ticket, ip) != 0) return send_json(c, "{\"error\":\"persist_fail\"}", 500);
+        ensure_user_files(id);
+
+        char* j = NULL;
+        if (asprintf(&j, "{\"token_type\":\"bearer\",\"access_token\":\"%s\",\"expires_in\":315360000,\"refresh_token\":\"\",\"id\":%d}",
+            tok[0] ? tok : "", id) < 0)
+            return send_json(c, "{\"error\":\"oom\"}", 500);
+        enum MHD_Result r = send_json(c, j, 200); free(j); update_session_runtime(c); return r;
+    }
+
+    if (strcmp(url, "/store/vouchers/transactions") == 0) {
+        char vid[128] = { 0 };
+        if (!(ctx && ctx->body && form_get_kv(ctx->body, "voucher_id", vid, sizeof(vid))))
+            return send_json(c, "{\"error\":\"voucher_id_missing\"}", 400);
+        char* j = NULL; if (asprintf(&j, "{\"transaction_id\":\"%s\"}", vid) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+        enum MHD_Result r = send_json(c, j, 200); free(j); return r;
+    }
+
+    if (strcmp(url, "/store/offers") == 0) {
+        int vendor4 = (ctx && ctx->body && strstr(ctx->body, "\"vendor\":4")) ? 1 : 0;
+        return reply_file_json(c, vendor4 ? "data/templates/credits.json" : "data/templates/store.json");
+    }
+
+    if (strcmp(url, "/store/purchases/transactions") == 0) {
+        const char* key = "\"offer_id\":\""; const char* p = ctx && ctx->body ? strstr(ctx->body, key) : NULL;
+        if (p) {
+            p += strlen(key); const char* e = strchr(p, '\"'); if (e) {
+                size_t n = (size_t)(e - p); char idbuf[256]; if (n >= sizeof(idbuf)) n = sizeof(idbuf) - 1; memcpy(idbuf, p, n); idbuf[n] = 0;
+                char* j = NULL; if (asprintf(&j, "{\"transaction_id\":\"%s\"}", idbuf) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+                enum MHD_Result r = send_json(c, j, 200); free(j); return r;
+            }
+        }
+        return send_json(c, "{\"error\":\"offer_id_missing\"}", 400);
+    }
+
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+static enum MHD_Result handle_put(struct MHD_Connection* c, const char* url, ConnCtx* ctx) {
+    if (strcmp(url, "/users/me/nickname") == 0) {
+        int id = 0; int rc = require_auth_id_not_banned(c, &id, NULL, 0);
+        if (rc != 0) return send_json(c, rc == 403 ? "{\"error\":\"banned\"}" : "{\"error\":\"unauthorized\"}", rc == 403 ? 403 : 401);
+
+        char nick[128] = { 0 };
+        if (!(ctx && ctx->body)) return send_json(c, "{\"error\":\"nickname_missing\"}", 400);
+        const char* key = "\"nickname\":\""; const char* p = strstr(ctx->body, key);
+        if (!p) return send_json(c, "{\"error\":\"nickname_missing\"}", 400);
+        p += strlen(key); const char* e = strchr(p, '\"'); if (!e) return send_json(c, "{\"error\":\"nickname_missing\"}", 400);
+        size_t n = (size_t)(e - p); if (n >= sizeof(nick)) n = sizeof(nick) - 1; memcpy(nick, p, n); nick[n] = 0;
+
+        ensure_user_files(id); save_user_nickname(id, nick);
+        pthread_mutex_lock(&g_sess_mx);
+        for (size_t i = 0; i < nsessions; i++) if (sessions[i].id == id) {
+            if (sessions[i].nickname) free(sessions[i].nickname);
+            sessions[i].nickname = strdup(nick);
+        }
+        pthread_mutex_unlock(&g_sess_mx);
+        return send_json(c, "{\"ok\":true}", 200);
+    }
+
+    // redeem voucher: PUT /store/vouchers/<uuid>  -> 204 + флаг в savedata
+    if (strncmp(url, "/store/vouchers/", 16) == 0) {
+        int uid = 0; int rc = require_auth_id_not_banned(c, &uid, NULL, 0);
+        if (rc != 0) return send_json(c, rc == 403 ? "{\"error\":\"banned\"}" : "{\"error\":\"unauthorized\"}", rc == 403 ? 403 : 401);
+        const char* vid = url + 16; if (!*vid) return send_json(c, "{\"error\":\"voucher_id_missing\"}", 400);
+
+        ensure_user_files(uid);
+        char vdir[256]; snprintf(vdir, sizeof(vdir), "data/users/%d/vouchers", uid); ensure_dir(vdir);
+        char mark[512]; snprintf(mark, sizeof(mark), "%s/%s.redeemed", vdir, vid);
+        if (access(mark, F_OK) != 0) { const char* line = "redeemed\n"; write_entire_file(mark, line, strlen(line)); }
+
+        const char* flag = voucher_uuid_to_savedata_flag(vid);
+        if (flag) { set_flag_in_savedata(uid, flag, 1); }
+
+        return send_no_content(c);
+    }
+
+    int id; const char* after = NULL;
+    if (parse_id_from_path(url, &id, &after) && after && strncmp(after, "/profile/private", 16) == 0) {
+        int owner = 0; int rc = require_auth_id_not_banned(c, &owner, NULL, 0);
+        if (rc != 0) return send_json(c, rc == 403 ? "{\"error\":\"banned\"}" : "{\"error\":\"unauthorized\"}", rc == 403 ? 403 : 401);
+        if (owner != id) return send_json(c, "{\"error\":\"forbidden\"}", 403);
+        ensure_user_files(id);
+        if (!(ctx && ctx->body)) return send_json(c, "{\"error\":\"empty_body\"}", 400);
+        char p[256]; snprintf(p, sizeof(p), "data/users/%d/savedata.json", id);
+        if (write_entire_file(p, ctx->body, ctx->body_len) != 0) return send_json(c, "{\"error\":\"write_fail\"}", 500);
+        return send_json(c, "{\"ok\":true}", 200);
+    }
+
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+// ---------- HTTP core ----------
+static enum MHD_Result ahc(void* cls, struct MHD_Connection* c,
+    const char* url, const char* method, const char* ver,
+    const char* upload_data, size_t* upload_data_size, void** con_cls)
+{
+    (void)cls; (void)ver;
+
+    // ранний BAN по IP
+    char ip[64] = { 0 }; get_client_ip_str(c, ip);
+    if (ip[0] && is_ip_banned_fs(ip)) return send_json(c, "{\"error\":\"banned\"}", 403);
+
+    ConnCtx* ctx = (ConnCtx*)(*con_cls);
+    if (!ctx) { ctx = (ConnCtx*)calloc(1, sizeof(ConnCtx)); *con_cls = ctx; return MHD_YES; }
+
+    if (strcmp(method, "OPTIONS") == 0) return send_json(c, "{}", 200);
+
+    if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) && *upload_data_size) {
+        size_t newlen = ctx->body_len + *upload_data_size; if (newlen > MAX_REQ_BODY) return MHD_NO;
+        ctx->body = (char*)realloc(ctx->body, newlen + 1); if (!ctx->body) return MHD_NO;
+        memcpy(ctx->body + ctx->body_len, upload_data, *upload_data_size);
+        ctx->body_len = newlen; ctx->body[newlen] = 0; *upload_data_size = 0; return MHD_YES;
+    }
+
+    if (strcmp(method, "GET") == 0)  return handle_get(c, url, ctx);
+    if (strcmp(method, "POST") == 0) return handle_post(c, url, ctx);
+    if (strcmp(method, "PUT") == 0)  return handle_put(c, url, ctx);
+
+    return send_json(c, "{\"error\":\"method_not_allowed\"}", 405);
+}
+static void req_done(void* cls, struct MHD_Connection* c, void** con_cls, enum MHD_RequestTerminationCode toe) {
+    (void)cls; (void)c; (void)toe;
+    ConnCtx* ctx = (ConnCtx*)(*con_cls); if (ctx) { free(ctx->body); free(ctx); }
+}
+
+// ---------- startup ----------
+#ifndef _WIN32
+static void load_all_sessions_at_startup(void) {
+    if (ensure_sessions_root() != 0) return;
+    DIR* d = opendir("data/sessions"); if (!d) return;
+    struct dirent* de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_type != DT_REG) continue;
+        const char* name = de->d_name; size_t len = strlen(name);
+        if (len < 5 || strcmp(name + len - 4, ".txt") != 0) continue;
+
+        char path[1024]; snprintf(path, sizeof(path), "data/sessions/%s", name);
+        char* b = NULL; size_t bl = 0; if (read_entire_file(path, &b, &bl) != 0) continue;
+
+        int id = 0; char* ticket = NULL; const char* q;
+        q = strstr(b, "\"id\":"); if (q) id = atoi(q + 5);
+
+        const char* TKP = "\"token\":\""; char token[2048] = { 0 };
+        q = strstr(b, TKP);
+        if (q) {
+            q += strlen(TKP); const char* e = strchr(q, '\"');
+            if (e) { size_t k = (size_t)(e - q); if (k >= sizeof(token)) k = sizeof(token) - 1; memcpy(token, q, k); token[k] = 0; }
+        }
+
+        // ip из имени файла
+        char ip[64] = { 0 };
+        size_t tlen = len - 4; if (tlen >= sizeof(ip)) tlen = sizeof(ip) - 1;
+        memcpy(ip, name, tlen); ip[tlen] = 0;
+
+        const char* TP = "\"ticket\":\""; q = strstr(b, TP);
+        if (q) { q += strlen(TP); const char* e = strchr(q, '\"'); if (e) { size_t k = (size_t)(e - q); ticket = (char*)malloc(k + 1); memcpy(ticket, q, k); ticket[k] = 0; } }
+
+        free(b);
+
+        Session* s = ensure_session_by_ip(ip, id, token[0] ? token : NULL, ticket ? ticket : "");
+        s->last_seen = time(NULL);
+        char nn[128] = { 0 }; if (load_user_nickname(id, nn, sizeof(nn)) == 0 && nn[0]) s->nickname = strdup(nn);
+        if (ticket) free(ticket);
+    }
+    closedir(d);
+}
+#endif
+
+// ---------- CLI ----------
+static void print_row_tagged(const char* tag, int id, const char* nickname, const char* token, const char* ticket, const char* ip, time_t last_seen) {
+    char ts[32] = { 0 };
+    if (last_seen) {
+        struct tm tm;
+#if defined(_WIN32)
+        localtime_s(&tm, &last_seen);
+#else
+        localtime_r(&last_seen, &tm);
+#endif
+        strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+    }
+    else strcpy(ts, "—");
+    printf("%s id=%d  nick=%s  ip=%s\n", tag ? tag : "", id, nickname ? nickname : "", ip ? ip : "");
+    printf("    token=%s\n", token ? token : "");
+    printf("    ticket=%s\n", ticket ? ticket : "");
+    printf("    last=%s\n", ts);
+}
+static void print_session_row(const Session* s) {
+    char ts[32] = { 0 }; struct tm tm; time_t t = s->last_seen;
+#if defined(_WIN32)
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+    const char* flag = is_ip_banned_fs(s->ip) ? "  [BANNED-IP]" : "";
+    printf("id=%d  nick=%s  ip=%s%s\n", s->id, s->nickname ? s->nickname : "", s->ip, flag);
+    printf("    token=%s\n", s->token ? s->token : "");
+    printf("    ticket=%s\n", s->ticket ? s->ticket : "");
+    printf("    last=%s\n", ts);
+}
+static void cli_list_snapshot(void) {
+    pthread_mutex_lock(&g_sess_mx);
+    size_t n = nsessions;
+    Session* snap = (Session*)calloc(n, sizeof(Session));
+    for (size_t i = 0; i < n; i++) {
+        Session* d = &snap[i]; Session* s = &sessions[i];
+        d->id = s->id;
+        d->token = s->token ? strdup(s->token) : NULL;
+        d->ticket = s->ticket ? strdup(s->ticket) : NULL;
+        d->nickname = s->nickname ? strdup(s->nickname) : NULL;
+        strncpy(d->ip, s->ip, sizeof(d->ip) - 1);
+        d->last_seen = s->last_seen;
+    }
+    pthread_mutex_unlock(&g_sess_mx);
+    printf("=== sessions (%zu) ===\n", n);
+    for (size_t i = 0; i < n; i++) {
+        print_session_row(&snap[i]);
+        free(snap[i].token); free(snap[i].ticket); free(snap[i].nickname);
+    }
+    free(snap);
+}
+static void cli_help(void) {
+    puts("Commands:");
+    puts("  help                 - show this help");
+    puts("  list active          - list active sessions (not banned)");
+    puts("  list banned          - list banned IPs");
+    puts("  ban ip <IP>          - persist ban by IP");
+    puts("  unban ip <IP>        - remove persist ban by IP");
+    puts("  list                 - snapshot of sessions");
+    puts("  quit                 - stop server");
+}
+static inline void prompt(void) { fputs("> ", stdout); fflush(stdout); }
+static void cli_list_active(void) {
+    pthread_mutex_lock(&g_sess_mx);
+    size_t n = nsessions; Session* snap = (Session*)calloc(n, sizeof(Session));
+    for (size_t i = 0; i < n; i++) {
+        Session* d = &snap[i]; Session* s = &sessions[i];
+        d->id = s->id; d->token = s->token ? strdup(s->token) : NULL; d->ticket = s->ticket ? strdup(s->ticket) : NULL;
+        d->nickname = s->nickname ? strdup(s->nickname) : NULL; strncpy(d->ip, s->ip, sizeof(d->ip) - 1); d->last_seen = s->last_seen;
+    }
+    pthread_mutex_unlock(&g_sess_mx);
+    printf("=== active sessions ===\n");
+    for (size_t i = 0; i < n; i++) {
+        Session* s = &snap[i]; if (!s->ip[0]) continue;
+        if (is_ip_banned_fs(s->ip)) continue;
+        print_row_tagged("[ACTIVE]", s->id, s->nickname, s->token, s->ticket, s->ip, s->last_seen);
+    }
+    for (size_t i = 0; i < n; i++) { free(snap[i].token); free(snap[i].ticket); free(snap[i].nickname); }
+    free(snap);
+}
+#ifndef _WIN32
+static void cli_list_banned(void) {
+    if (ensure_revoked_ip_root() != 0) { puts("=== banned: none ==="); return; }
+    DIR* d = opendir("data/revoked_ip"); if (!d) { puts("=== banned: none ==="); return; }
+    printf("=== banned IPs ===\n"); struct dirent* de; int any = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_type != DT_REG) continue; size_t len = strlen(de->d_name);
+        if (len < 5 || strcmp(de->d_name + len - 4, ".ban") != 0) continue;
+        char path[768]; snprintf(path, sizeof(path), "data/revoked_ip/%s", de->d_name);
+        char* b = NULL; size_t bl = 0; if (read_entire_file(path, &b, &bl) != 0) continue;
+        // файл содержит строку с IP
+        for (size_t i = 0; i < bl; i++) { if (b[i] == '\r' || b[i] == '\n') { b[i] = 0; break; } }
+        int id = find_id_for_ip_noassign(b); char nick[128] = { 0 }; if (id > 0) load_user_nickname(id, nick, sizeof(nick));
+        print_row_tagged("[BANNED]", id, nick[0] ? nick : NULL, "", "", b, 0);
+        free(b); any = 1;
+    }
+    closedir(d); if (!any) puts("(none)");
+}
+#else
+static void cli_list_banned(void) { puts("=== banned IPs ==="); puts("(listing not implemented on Windows)"); }
+#endif
+static void* cli_thread(void* _) {
+    (void)_; setvbuf(stdout, NULL, _IONBF, 0);
+    char line[4096]; prompt();
+    while (!g_stop && fgets(line, sizeof(line), stdin)) {
+        char* p = line; while (*p == ' ' || *p == '\t') ++p;
+        size_t n = strlen(p); while (n && (p[n - 1] == '\n' || p[n - 1] == '\r' || p[n - 1] == ' ' || p[n - 1] == '\t')) p[--n] = 0;
+        if (n == 0) { prompt(); continue; }
+        if (strcasecmp(p, "help") == 0 || strcmp(p, "?") == 0) cli_help();
+        else if (strcasecmp(p, "list active") == 0) cli_list_active();
+        else if (strcasecmp(p, "list banned") == 0) cli_list_banned();
+        else if (strncasecmp(p, "ban ip ", 7) == 0) { const char* ip = p + 7; set_ip_banned_fs(ip, 1); puts("Banned (persist by IP)."); }
+        else if (strncasecmp(p, "unban ip ", 9) == 0) { const char* ip = p + 9; set_ip_banned_fs(ip, 0); puts("Unbanned IP."); }
+        else if (strcasecmp(p, "list") == 0)             cli_list_snapshot();
+        else if (strcasecmp(p, "quit") == 0 || strcasecmp(p, "exit") == 0) { puts("Stopping…"); g_stop = 1; break; }
+        else puts("Unknown command. Try: help");
+        prompt();
+    }
+    return NULL;
+}
+
+// ---------- main ----------
+static void PrintBatBar(void) {
+    printf("\n--- BatComputer ---\n");
+}
+int main(int argc, char** argv) {
+    srand((unsigned)time(NULL));
+    int port = (argc > 1) ? atoi(argv[1]) : PORT_DEFAULT;
+
+    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+
+    ensure_dir("data"); ensure_sessions_root(); ensure_users_root(); ensure_templates(); ensure_revoked_ip_root();
+#ifndef _WIN32
+    load_all_sessions_at_startup();
+#endif
+
+    struct MHD_Daemon* d = MHD_start_daemon(
+        MHD_USE_SELECT_INTERNALLY,
+        port, NULL, NULL, ahc, NULL,
+        MHD_OPTION_NOTIFY_COMPLETED, req_done, NULL,
+        MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)15,
+        MHD_OPTION_END
+    );
+    if (!d) { fprintf(stderr, "Failed to start on %d\n", port); return 1; }
+
+    PrintBatBar();
+    printf("BatComputer listening on 0.0.0.0:%d\n", port);
+
+    pthread_t cli_thr; if (pthread_create(&cli_thr, NULL, cli_thread, NULL) != 0) { perror("pthread_create(cli)"); }
+
+    while (!g_stop) usleep(200000);
+    MHD_stop_daemon(d); puts("Stopped gracefully.");
+    void* _; pthread_join(cli_thr, &_);
+    return 0;
+}

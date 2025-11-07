@@ -1,0 +1,452 @@
+﻿// BatmanAO-Server.c — IP-сейв + валюта + ОТКРЫТИЕ кейсов Cobblepot
+// gcc -O2 BatmanAO-Server.c -o BatmanAO-Server -lmicrohttpd
+#define _GNU_SOURCE
+#include <microhttpd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
+#include <time.h>
+#include <inttypes.h>
+
+#define MAX_REQ (1024*1024)
+
+typedef struct { char* body; size_t len; } Ctx;
+
+// ============ FS ============
+static int ensure_dir(const char* p) {
+#ifdef _WIN32
+    _mkdir(p); return 0;
+#else
+    return (mkdir(p, 0755) == 0 || errno == EEXIST) ? 0 : -1;
+#endif
+}
+static int write_all(const char* path, const void* data, size_t n) {
+    FILE* f = fopen(path, "wb"); if (!f) return -1;
+    size_t w = fwrite(data, 1, n, f); fclose(f); return (w == n) ? 0 : -2;
+}
+static char* read_all(const char* path, size_t* outlen) {
+    FILE* f = fopen(path, "rb"); if (!f) { if (outlen)*outlen = 0; return NULL; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char* buf = (char*)malloc((size_t)sz + 1); if (!buf) { fclose(f); return NULL; }
+    fread(buf, 1, (size_t)sz, f); fclose(f); buf[sz] = 0; if (outlen)*outlen = (size_t)sz; return buf;
+}
+
+// ============ IP ============
+static void ip_to_safe(const char* ip, char* out, size_t outsz) {
+    size_t j = 0; for (size_t i = 0; ip && ip[i] && j + 1 < outsz; ++i) {
+        char c = ip[i]; out[j++] = (c == ':' || c == '/' || c == '\\') ? '_' : c;
+    } out[j] = 0;
+}
+static const char* client_ip(struct MHD_Connection* c, char buf[64]) {
+    buf[0] = 0;
+#ifndef _WIN32
+    const union MHD_ConnectionInfo* ci = MHD_get_connection_info(c, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
+    if (ci && ci->client_addr) {
+        const struct sockaddr* sa = ci->client_addr;
+        if (sa->sa_family == AF_INET) {
+            struct sockaddr_in* in = (struct sockaddr_in*)sa; inet_ntop(AF_INET, &in->sin_addr, buf, 64);
+        }
+        else if (sa->sa_family == AF_INET6) {
+            struct sockaddr_in6* in6 = (struct sockaddr_in6*)sa; inet_ntop(AF_INET6, &in6->sin6_addr, buf, 64);
+        }
+    }
+#endif
+    return buf[0] ? buf : NULL;
+}
+static void user_base_from_ip(const char* ip, char base[256]) {
+    char safe[64]; ip_to_safe(ip, safe, sizeof(safe));
+    snprintf(base, 256, "data/users/%s", safe[0] ? safe : "0");
+}
+static void user_paths(const char* ip, char base[256], char savedata[512]) {
+    ensure_dir("data"); ensure_dir("data/users");
+    user_base_from_ip(ip, base); ensure_dir(base);
+    snprintf(savedata, 512, "%s/savedata.json", base);
+}
+
+// ============ HTTP ============
+static void add_cors(struct MHD_Response* r) {
+    MHD_add_response_header(r, "Access-Control-Allow-Origin", "*");
+    MHD_add_response_header(r, "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+    MHD_add_response_header(r, "Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
+}
+static enum MHD_Result send_json(struct MHD_Connection* c, const char* s, int code) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(strlen(s), (void*)s, MHD_RESPMEM_MUST_COPY);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Content-Type", "application/json; charset=utf-8");
+    add_cors(r);
+    enum MHD_Result out = MHD_queue_response(c, code, r); MHD_destroy_response(r); return out;
+}
+static enum MHD_Result send_fireteam(struct MHD_Connection* c, const char* s, int code) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(strlen(s), (void*)s, MHD_RESPMEM_MUST_COPY);
+    if (!r) return MHD_NO;
+    MHD_add_response_header(r, "Content-Type", "application/vnd.fireteam.data+json; charset=utf-8");
+    MHD_add_response_header(r, "Cache-Control", "no-store");
+    add_cors(r);
+    enum MHD_Result out = MHD_queue_response(c, code, r); MHD_destroy_response(r); return out;
+}
+static enum MHD_Result send_204(struct MHD_Connection* c) {
+    struct MHD_Response* r = MHD_create_response_from_buffer(0, (void*)"", MHD_RESPMEM_PERSISTENT);
+    if (!r) return MHD_NO; add_cors(r);
+    enum MHD_Result out = MHD_queue_response(c, 204, r); MHD_destroy_response(r); return out;
+}
+
+// ============ WALLET (валюта) ============
+static int wallet_path(const char* ip, char path[512]) {
+    char base[256], savedata[512]; (void)savedata;
+    user_paths(ip, base, savedata);
+    snprintf(path, 512, "%s/wallet.txt", base);
+    return 0;
+}
+static int64_t wallet_load(const char* ip) {
+    char path[512]; wallet_path(ip, path);
+    FILE* f = fopen(path, "rb"); if (!f) return 0;
+    char buf[64] = { 0 }; fread(buf, 1, sizeof(buf) - 1, f); fclose(f);
+    long long v = 0; if (sscanf(buf, "%lli", &v) != 1) v = 0; return (int64_t)v;
+}
+static int wallet_store(const char* ip, int64_t v) {
+    char path[512]; wallet_path(ip, path);
+    char tmp[64]; int n = snprintf(tmp, sizeof(tmp), "%lli\n", (long long)v);
+    return write_all(path, tmp, (size_t)n);
+}
+static int64_t wallet_add(const char* ip, int64_t delta) {
+    int64_t cur = wallet_load(ip); long long now = cur + delta; if (now < 0) now = 0;
+    wallet_store(ip, now); return now;
+}
+
+// ============ tiny JSON helpers (для savedata.patch) ============
+static void str_append(char** s, size_t* len, const char* add) {
+    size_t al = strlen(add);
+    *s = (char*)realloc(*s, *len + al + 1);
+    memcpy(*s + *len, add, al); *len += al; (*s)[*len] = 0;
+}
+// добавить элемент в верхнеуровневый массив "Key":[ ... ] (создать, если нет)
+static char* json_add_or_append_array(char* json, const char* Key, const char* elemRaw) {
+    if (!json) { json = strdup("{}"); }
+    char* pos = strstr(json, Key);
+    if (pos) {
+        char* arr = strchr(pos, '['); char* end = NULL;
+        if (arr) {
+            int depth = 0; for (char* p = arr; *p; ++p) {
+                if (*p == '[') depth++; else if (*p == ']') { depth--; if (depth == 0) { end = p; break; } }
+            }
+        }
+        if (arr && end) {
+            int need_comma = 0; for (char* t = arr + 1; t < end; ++t) { if (*t != ' ' && *t != '\n' && *t != '\r' && *t != '\t') { need_comma = 1; break; } }
+            size_t head = (size_t)(end - json), tail = strlen(end);
+            char* out = (char*)malloc(head + (need_comma ? 1 : 0) + strlen(elemRaw) + tail + 1);
+            memcpy(out, json, head);
+            size_t j = head; if (need_comma) out[j++] = ',';
+            memcpy(out + j, elemRaw, strlen(elemRaw)); j += strlen(elemRaw);
+            memcpy(out + j, end, tail); j += tail; out[j] = 0;
+            free(json); return out;
+        }
+    }
+    // массива нет — вставим перед '}'
+    char* last = strrchr(json, '}');
+    if (!last) {
+        size_t L = 0; char* out = NULL;
+        str_append(&out, &L, "{"); str_append(&out, &L, Key); str_append(&out, &L, ":["); str_append(&out, &L, elemRaw); str_append(&out, &L, "]}");
+        free(json); return out;
+    }
+    int need_comma = 0; const char* p = last - 1;
+    while (p >= json && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) --p;
+    if (p >= json && *p != '{' && *p != ',') need_comma = 1;
+
+    size_t head = (size_t)(last - json), tail = strlen(last);
+    size_t addsz = (need_comma ? 1 : 0) + strlen(Key) + 3 + strlen(elemRaw) + 2;
+    char* out = (char*)malloc(head + addsz + tail + 1);
+    size_t j = 0;
+    memcpy(out + j, json, head); j += head;
+    if (need_comma) out[j++] = ',';
+    memcpy(out + j, Key, strlen(Key)); j += strlen(Key);
+    out[j++] = ':'; out[j++] = '[';
+    memcpy(out + j, elemRaw, strlen(elemRaw)); j += strlen(elemRaw);
+    out[j++] = ']';
+    memcpy(out + j, last, tail); j += tail; out[j] = 0;
+    free(json); return out;
+}
+// установить верхний флаг "key":true/false (создать, если нет)
+static char* json_set_top_flag(char* json, const char* key, int value) {
+    if (!json) { json = strdup("{}"); }
+    char patF[256], patT[256]; snprintf(patF, sizeof(patF), "\"%s\":false", key); snprintf(patT, sizeof(patT), "\"%s\":true", key);
+    const char* src = value ? patF : patT; const char* dst = value ? patT : patF;
+
+    char* pos = strstr(json, src);
+    if (pos) {
+        size_t head = (size_t)(pos - json), tail = strlen(pos + strlen(src));
+        char* out = (char*)malloc(head + strlen(dst) + tail + 1);
+        memcpy(out, json, head);
+        memcpy(out + head, dst, strlen(dst));
+        memcpy(out + head + strlen(dst), pos + strlen(src), tail);
+        out[head + strlen(dst) + tail] = 0;
+        free(json); return out;
+    }
+    // нет ни true, ни false — вставим
+    char* last = strrchr(json, '}');
+    if (!last) { free(json); return strdup(value ? "{\"tmp\":true}" : "{\"tmp\":false}"); }
+    int need_comma = 0; const char* p = last - 1;
+    while (p >= json && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) --p;
+    if (p >= json && *p != '{' && *p != ',') need_comma = 1;
+
+    char add[300]; snprintf(add, sizeof(add), "\"%s\":%s", key, value ? "true" : "false");
+    size_t head = (size_t)(last - json), tail = strlen(last);
+    char* out = (char*)malloc(head + (need_comma ? 1 : 0) + strlen(add) + tail + 1);
+    size_t j = 0;
+    memcpy(out + j, json, head); j += head;
+    if (need_comma) out[j++] = ',';
+    memcpy(out + j, add, strlen(add)); j += strlen(add);
+    memcpy(out + j, last, tail); j += tail; out[j] = 0;
+    free(json); return out;
+}
+
+// ============ формы ============
+static const char* form_find(const char* body, const char* key, char out[256]) {
+    out[0] = 0; if (!body || !key) return NULL;
+    size_t klen = strlen(key); const char* p = body;
+    while ((p = strstr(p, key))) {
+        if ((p == body || p[-1] == '&') && p[klen] == '=') {
+            p += klen + 1; size_t n = 0; while (p[n] && p[n] != '&' && n + 1 < 255) { out[n] = (p[n] == '+') ? ' ' : p[n]; n++; }
+            out[n] = 0; return out;
+        }
+        p += klen;
+    }
+    return NULL;
+}
+
+// ============ ваучеры Cobblepot ============
+typedef enum { SATCHEL, CASE_, CRATE, PREMIUM } BoxKind;
+
+static const struct { const char* uuid; const char* flag; BoxKind kind; } VOUCHERS[] = {
+  { "e8fd70ec-f3ec-519b-8b57-70518c4c4f74", "WeaponCache_Satchel1",   SATCHEL },
+  { "640144eb-7862-5186-90d0-606211ec2271", "WeaponCache_Case1",      CASE_   },
+  { "54d80a04-cfbc-51a4-91a1-a88a5c96e7ea", "WeaponCache_Crate1",     CRATE   },
+  { "82a9febc-5f11-57db-8464-2ed2b4df74f9", "WeaponCache_Container1", PREMIUM },
+  { NULL, NULL, SATCHEL }
+};
+
+// мини-лут пул (идентификаторы совпадают с твоим savedata)
+static const char* WEAPON_SKINS[] = { "GDWeaponSkin", "RShotgun01Tg" };
+static const char* GADGETS[] = { "RTacticalDart01Tg","RTacticalDart02Tg","GDThugUAV1","GDThugUAV2","GDThugUltrasonicPulse1" };
+static const char* FACEPAINTS[] = { "Bane_FacePaint_03" };
+static const char* FACEGEAR[] = { "Bane_Goggles_01" };
+static const char* UNDERSHIRTS[] = { "Bane_Muscle_Vest_01a","Bane_Muscle_Vest_01b" };
+
+static int rnd(int n) { return (n <= 1) ? 0 : (rand() % n); }
+
+// добавить «выпавшее» в RecentUnlocks
+static char* grant_drop(char* json) {
+    char buf[256];
+
+    // 1) скин оружия
+    snprintf(buf, sizeof(buf), "\"%s\"", WEAPON_SKINS[rnd((int)(sizeof(WEAPON_SKINS) / sizeof(WEAPON_SKINS[0])))]);
+    json = json_add_or_append_array(json, "\"WeaponSkinRecentUnlocks\"", buf);
+
+    // 2) иногда — гаджет
+    if (rnd(2) == 0) {
+        snprintf(buf, sizeof(buf), "\"%s\"", GADGETS[rnd((int)(sizeof(GADGETS) / sizeof(GADGETS[0])))]);
+        json = json_add_or_append_array(json, "\"GadgetRecentUnlocks\"", buf);
+    }
+
+    // 3) иногда — косметика Bane
+    if (rnd(2) == 0) {
+        char obj[256];
+        snprintf(obj, sizeof(obj), "{\"RecentUnlock\":\"%s\",\"SkinIndex\":-1}", FACEPAINTS[rnd((int)(sizeof(FACEPAINTS) / sizeof(FACEPAINTS[0])))]);
+        json = json_add_or_append_array(json, "\"FacePaintRecentUnlocks\"", obj);
+        snprintf(obj, sizeof(obj), "{\"RecentUnlock\":\"%s\",\"SkinIndex\":-1}", FACEGEAR[rnd((int)(sizeof(FACEGEAR) / sizeof(FACEGEAR[0])))]);
+        json = json_add_or_append_array(json, "\"FaceGearRecentUnlocks\"", obj);
+        snprintf(obj, sizeof(obj), "{\"RecentUnlock\":\"%s\",\"SkinIndex\":-1}", UNDERSHIRTS[rnd((int)(sizeof(UNDERSHIRTS) / sizeof(UNDERSHIRTS[0])))]);
+        json = json_add_or_append_array(json, "\"UndershirtRecentUnlocks\"", obj);
+    }
+    return json;
+}
+
+static char* redeem_box_apply(char* json, const char* flag, BoxKind kind) {
+    // ставим открытие + redeemed
+    json = json_set_top_flag(json, flag, 1);
+    char flagR[128]; snprintf(flagR, sizeof(flagR), "%s_Redeemed", flag);
+    json = json_set_top_flag(json, flagR, 1);
+
+    // количество выпадений
+    int drops = (kind == SATCHEL) ? 1 : (kind == CASE_) ? 2 : (kind == CRATE) ? 3 : 4;
+    for (int i = 0; i < drops; i++) json = grant_drop(json);
+    return json;
+}
+
+static const char* voucher_to_flag_and_kind(const char* uuid, BoxKind* outKind) {
+    for (int i = 0; VOUCHERS[i].uuid; ++i) {
+        if (strcmp(uuid, VOUCHERS[i].uuid) == 0) { if (outKind)*outKind = VOUCHERS[i].kind; return VOUCHERS[i].flag; }
+    }
+    return NULL;
+}
+
+// ============ роуты ============
+static enum MHD_Result handle_get(struct MHD_Connection* c, const char* url) {
+    if (strcmp(url, "/users/me") == 0) {
+        char ip[64] = { 0 }; client_ip(c, ip);
+        char j[256]; snprintf(j, sizeof(j), "{\"id\":\"%s\",\"display_name\":\"Player\",\"entitlements\":[]}", ip[0] ? ip : "0");
+        return send_json(c, j, 200);
+    }
+    if (strcmp(url, "/users/me/inventory") == 0) {
+        char ip[64] = { 0 }; client_ip(c, ip);
+        long long total = wallet_load(ip);
+        char* j = NULL;
+        if (asprintf(&j, "{ \"inventory\":{ \"b0be7fae-1c6a-5ddf-b0de-97db7c8afa48\":%lld } }", total) < 0)
+            return send_json(c, "{\"error\":\"oom\"}", 500);
+        enum MHD_Result r = send_json(c, j, 200); free(j); return r;
+    }
+    if (strcmp(url, "/files/netvars.dat") == 0) {
+        static const char* body = "netvar_version=1\n";
+        struct MHD_Response* r = MHD_create_response_from_buffer(strlen(body), (void*)body, MHD_RESPMEM_PERSISTENT);
+        if (!r) return MHD_NO; MHD_add_response_header(r, "Content-Type", "text/plain; charset=utf-8"); add_cors(r);
+        enum MHD_Result out = MHD_queue_response(c, 200, r); MHD_destroy_response(r); return out;
+    }
+    if (strstr(url, "/profile/private")) {
+        char ip[64] = { 0 }; client_ip(c, ip);
+        char base[256], path[512]; user_paths(ip, base, path);
+        size_t n = 0; char* buf = read_all(path, &n);
+        if (!buf) return send_json(c, "{}", 200);
+        enum MHD_Result r = send_json(c, buf, 200); free(buf); return r;
+    }
+    return send_json(c, "{}", 200);
+}
+
+static enum MHD_Result handle_put(struct MHD_Connection* c, const char* url, Ctx* ctx) {
+    char ip[64] = { 0 }; client_ip(c, ip);
+    char base[256], savedata_path[512]; user_paths(ip, base, savedata_path);
+
+    // сохранение профиля
+    if (strstr(url, "/profile/private")) {
+        if (!ctx->body || !ctx->len) return send_json(c, "{\"error\":\"empty\"}", 400);
+        if (write_all(savedata_path, ctx->body, ctx->len) != 0) return send_json(c, "{\"error\":\"write_fail\"}", 500);
+        return send_json(c, "{}", 200);
+    }
+
+    // redeem ваучера
+    if (strncmp(url, "/store/vouchers/", 16) == 0) {
+        const char* uuid = url + 16;
+        if (!*uuid) return send_json(c, "{}", 200); // странный клиент
+
+        // анти-дубль
+        char vdir[512]; snprintf(vdir, sizeof(vdir), "%s/vouchers", base); ensure_dir(vdir);
+        char mark[768]; snprintf(mark, sizeof(mark), "%s/%s.redeemed", vdir, uuid);
+        if (access(mark, F_OK) == 0) return send_204(c);
+
+        BoxKind kind = SATCHEL;
+        const char* flag = voucher_to_flag_and_kind(uuid, &kind);
+        if (!flag) {
+            const char* line = "redeemed\n"; write_all(mark, line, strlen(line));
+            return send_204(c);
+        }
+
+        // загрузка/создание savedata
+        size_t n = 0; char* json = read_all(savedata_path, &n);
+        if (!json) json = strdup("{}");
+
+        // применяем лут
+        json = redeem_box_apply(json, flag, kind);
+
+        // сохранить
+        if (write_all(savedata_path, json, strlen(json)) != 0) { free(json); return send_json(c, "{\"error\":\"write_fail\"}", 500); }
+        free(json);
+
+        // пометка redeemed
+        const char* line = "redeemed\n"; write_all(mark, line, strlen(line));
+        return send_204(c);
+    }
+
+    return send_json(c, "{\"error\":\"not_found\"}", 404);
+}
+
+static enum MHD_Result handle_post(struct MHD_Connection* c, const char* url, Ctx* ctx) {
+    // валюта (как у тебя): /actions/arbitrate
+    if (strcmp(url, "/actions/arbitrate") == 0) {
+        char ip[64] = { 0 }; client_ip(c, ip);
+        const char* body = (ctx && ctx->body) ? ctx->body : "";
+
+        long long qty = 0;
+        const char* qkey = "\"quantity\""; const char* qp = strstr(body, qkey);
+        if (qp) { qp += strlen(qkey); while (*qp && (*qp == ' ' || *qp == '\t' || *qp == '\r' || *qp == '\n' || *qp == ':')) ++qp; qty = strtoll(qp, NULL, 10); }
+        else { char tmp[256]; if (form_find(body, "quantity", tmp)) qty = atoll(tmp); }
+
+        char item[256] = "b0be7fae-1c6a-5ddf-b0de-97db7c8afa48";
+        const char* ikey = "\"item_id\""; const char* iptr = strstr(body, ikey);
+        if (iptr) {
+            iptr += strlen(ikey); while (*iptr && (*iptr == ' ' || *iptr == '\t' || *iptr == '\r' || *iptr == '\n' || *iptr == ':')) ++iptr;
+            if (*iptr == '\"') { ++iptr; size_t n = 0; while (iptr[n] && iptr[n] != '\"' && n + 1 < sizeof(item)) { item[n] = iptr[n]; n++; } item[n] = 0; }
+        }
+        else { char tmp[256]; if (form_find(body, "item_id", tmp) && tmp[0]) strncpy(item, tmp, sizeof(item) - 1); }
+
+        long long total = wallet_add(ip, qty);
+        char* j = NULL;
+        if (asprintf(&j,
+            "{\"results\":[[\"add_to_inventory\",{"
+            "\"item_id\":\"%s\",\"delta\":%lld,\"total\":%lld,\"applied\":true,\"kind\":\"currency\"}]]}",
+            item, qty, total) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+        enum MHD_Result r = send_fireteam(c, j, 200); free(j); return r;
+    }
+
+    // начало «транзакции» ваучера — вернём тот же uuid
+    if (strcmp(url, "/store/vouchers/transactions") == 0) {
+        const char* body = (ctx && ctx->body) ? ctx->body : "";
+        const char* key = "voucher_id="; const char* p = strstr(body, key);
+        char uuid[128] = { 0 };
+        if (p) { p += strlen(key); size_t n = 0; while (p[n] && p[n] != '&' && n + 1 < sizeof(uuid)) { uuid[n] = p[n]; n++; } uuid[n] = 0; }
+        if (!uuid[0]) return send_json(c, "{\"error\":\"voucher_id_missing\"}", 400);
+        char* j = NULL; if (asprintf(&j, "{\"transaction_id\":\"%s\"}", uuid) < 0) return send_json(c, "{\"error\":\"oom\"}", 500);
+        enum MHD_Result r = send_json(c, j, 200); free(j); return r;
+    }
+
+    return send_json(c, "{}", 200);
+}
+
+// ============ MHD ============
+static enum MHD_Result ahc(void* cls, struct MHD_Connection* c,
+    const char* url, const char* method, const char* ver,
+    const char* upload, size_t* upsz, void** con_cls)
+{
+    (void)cls; (void)ver;
+    Ctx* ctx = (Ctx*)(*con_cls);
+    if (!ctx) { ctx = (Ctx*)calloc(1, sizeof(Ctx)); *con_cls = ctx; return MHD_YES; }
+
+    if (strcmp(method, "OPTIONS") == 0) return send_json(c, "{}", 200);
+
+    if ((strcmp(method, "PUT") == 0 || strcmp(method, "POST") == 0) && *upsz) {
+        size_t nl = ctx->len + *upsz; if (nl > MAX_REQ) return MHD_NO;
+        ctx->body = (char*)realloc(ctx->body, nl + 1);
+        memcpy(ctx->body + ctx->len, upload, *upsz);
+        ctx->len = nl; ctx->body[nl] = 0; *upsz = 0; return MHD_YES;
+    }
+
+    if (strcmp(method, "GET") == 0)  return handle_get(c, url);
+    if (strcmp(method, "POST") == 0) return handle_post(c, url, ctx);
+    if (strcmp(method, "PUT") == 0)  return handle_put(c, url, ctx);
+
+    return send_json(c, "{}", 200);
+}
+static void done(void* cls, struct MHD_Connection* c, void** con_cls, enum MHD_RequestTerminationCode toe) {
+    (void)cls; (void)c; (void)toe;
+    Ctx* ctx = (Ctx*)(*con_cls); if (ctx) { free(ctx->body); free(ctx); }
+}
+
+int main(int argc, char** argv) {
+    srand((unsigned)time(NULL));
+    int port = (argc > 1) ? atoi(argv[1]) : 8385;
+    ensure_dir("data"); ensure_dir("data/users");
+
+    struct MHD_Daemon* d = MHD_start_daemon(
+        MHD_USE_SELECT_INTERNALLY,
+        port, NULL, NULL, ahc, NULL,
+        MHD_OPTION_NOTIFY_COMPLETED, done, NULL,
+        MHD_OPTION_END);
+    if (!d) { fprintf(stderr, "start fail %d\n", port); return 1; }
+    printf("BatmanAO-Server listening on 0.0.0.0:%d\n", port);
+    for (;;) pause();
+    MHD_stop_daemon(d); return 0;
+}
